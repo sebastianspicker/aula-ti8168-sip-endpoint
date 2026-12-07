@@ -6,16 +6,19 @@ TI8168 peripherals before testing on a physical board.
 
 > _Claude was used to polish and proof-read the code and documentation of this repository._
 
+> **Archived proof of concept.** This repository is no longer maintained and is provided "as is", without warranty or support. This project shows that an existing TI8168 media board can be given an open-source SIP endpoint and web console, developed on a host and under QEMU, instead of depending on vendor firmware or replacing the hardware. **Alternatives:** [baresip](https://github.com/baresip/baresip), [Linphone](https://www.linphone.org/). See [Alternatives](#alternatives).
+
 <details>
 <summary>Status and limitations</summary>
 
-Aula is independent experimental software for developing a TI8168 SIP
-endpoint and web console. Developed independently alongside my main
-professional work. It remains a starting point for development and
-adaptation, rather than a ready-to-use appliance. Host and selected QEMU
-checks cover specific behavior; full-board equivalence, sustained hardware
-media, public Zoom interoperability and production deployment remain
-unqualified.
+**Project status: archived proof of concept.** This project shows that an existing
+TI8168 media board can be given an open-source SIP endpoint and web console, developed
+on a host and under QEMU, instead of depending on vendor firmware or replacing the
+hardware. It is no longer maintained and is provided "as is". Review and test it before
+reuse; you are responsible for adapting it to your needs. Developed independently
+alongside my main professional work. Host and selected QEMU checks cover specific
+behavior; full-board equivalence was not established. Public Zoom interoperability,
+production TLS, sustained hardware media and full recovery were not tested on a device.
 
 **Disclaimer.** Emulator results do not establish that a physical deployment
 is safe or supported. Validate your own target against the fidelity and
@@ -36,7 +39,7 @@ interrupts, GPIO, watchdog resets and channel-zero Ethernet DMA. DSP, video,
 audio, full clock/power control and board wiring remain incomplete; see the
 [fidelity matrix](lab/qemu/FIDELITY.md). This is development software, not a
 released appliance image. Public Zoom interoperability, production TLS,
-sustained hardware media and full recovery still need device testing.
+sustained hardware media and full recovery were not tested on a device.
 
 The development lanes share source checks, but neither replaces testing on the
 actual board:
@@ -167,6 +170,15 @@ content are not copied, linked into this source tree, or redistributed here.
 - [QEMU model fidelity](lab/qemu/FIDELITY.md)
 - [ARM application execution](lab/arm-userspace/README.md)
 - [Logical-emulator fidelity](lab/emulator/FIDELITY.md)
+
+## Alternatives
+
+These maintained projects cover similar ground.
+
+| Project | What it is | Type | Link |
+|---|---|---|---|
+| baresip | Portable, modular SIP user agent with audio and video | open source | [github.com](https://github.com/baresip/baresip) |
+| Linphone | SIP softphone and SDK (liblinphone) | open source | [linphone.org](https://www.linphone.org/) |
 
 ## License
 
