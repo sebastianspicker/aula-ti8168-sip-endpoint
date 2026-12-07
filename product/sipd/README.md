@@ -18,37 +18,46 @@ The CMake project builds:
   RTP/RTCP, media, backend, platform, and LSZ1 control modules;
 - `aula-sipd`, the foreground daemon entry point.
 
-Public headers live under `include/aula_sipd/`. The gateway-facing control
-server uses bounded `SOCK_SEQPACKET` messages on a Unix socket (the macOS host
-lane uses `SOCK_STREAM`, which has no `AF_UNIX` seqpacket support; LSZ1
-framing is identical) and authenticates the configured peer UID. It has no TCP or UDP control listener. Supported
-operations are typed status, call, DTMF, media, settings, credentials,
-diagnostics, event, and read-only metrics requests; the protocol does not
-accept raw SIP URIs, commands, or arbitrary paths. Metrics use opcode 10 and
-do not alter the legacy opcode-1 status payload. Stream counters reset with a
-media session and poll-lateness counters reset with the process. The current
-backend health contract is session-wide, so its drop and restart counters are
-repeated for both stream entries.
+Public headers live under `include/aula_sipd/`.
 
-State-changing commands (originate, hangup, DTMF, media, credential
-replacement, and settings writes) are deduplicated: the daemon keeps the last
-16 completed replies keyed by request ID, opcode, and a keyed payload
-fingerprint for 120 seconds, so a retried request whose reply was lost gets
-the original reply instead of running twice. Reusing a live request ID for a
-different payload returns `REQUEST_ID_CONFLICT`. A reply too large to retain
-is delivered once; a retry then gets `REPLAY_UNAVAILABLE`. Reads (status,
-diagnostics, events, metrics, and empty settings reads) are never cached.
+The gateway-facing control server uses bounded `SOCK_SEQPACKET` messages on a
+Unix socket (the macOS host lane uses `SOCK_STREAM`, which has no `AF_UNIX`
+seqpacket support; LSZ1 framing is identical) and authenticates the configured
+peer UID. It has no TCP or UDP control listener. Supported operations are typed
+status, call, DTMF, media, settings, credentials, diagnostics, event, and
+read-only metrics requests; the protocol does not accept raw SIP URIs, commands,
+or arbitrary paths.
+
 Request payloads are a strict JSON subset: JSON whitespace only, no leading
-zeros, and printable ASCII strings without escapes, so non-ASCII credentials
-are rejected by design. Only the configured gateway UID can connect, so the
+zeros, and printable ASCII strings without escapes, so non-ASCII credentials are
+rejected by design.
+
+State-changing commands (originate, hangup, DTMF, media, credential replacement,
+and settings writes) are deduplicated: the daemon keeps the last 16 completed
+replies keyed by request ID, opcode, and a keyed payload fingerprint for 120
+seconds, so a retried request whose reply was lost gets the original reply
+instead of running twice. Reusing a live request ID for a different payload
+returns `REQUEST_ID_CONFLICT`. A reply too large to retain is delivered once; a
+retry then gets `REPLAY_UNAVAILABLE`. Reads (status, diagnostics, events,
+metrics, and empty settings reads) are never cached.
+
+Control peers are authorized on acceptance and retained in nonblocking slots
+with an absolute one-second deadline. The runtime uses eight slots (maximum 64).
+Each poll accepts at most one connection and rotates service among ready
+clients; blocked responses remain bounded and every retained descriptor closes
+on expiry or destruction. Only the configured gateway UID can connect, so the
 bounded connection slots are not defended against that trusted peer.
 
 The standalone RS-232 observation-to-call bridge and its public header were
-removed from this maintained source. Existing LSZ1 call operations remain;
-there is no RS-232 adapter in the daemon. This is an intentional public C API
-removal, separate from any future protocol migration.
+removed from this maintained source. Existing LSZ1 call operations remain; there
+is no RS-232 adapter in the daemon. This is an intentional public C API removal,
+separate from any future protocol migration.
 
-The opcode-10 response shape is:
+Metrics use opcode 10 and do not alter the legacy opcode-1 status payload.
+Stream counters reset with a media session and poll-lateness counters reset with
+the process. The current backend health contract is session-wide, so its drop
+and restart counters are repeated for both stream entries. The opcode-10
+response shape is:
 
 ```json
 {
@@ -81,62 +90,6 @@ measured against the earliest internal service deadline captured when polling
 starts. An earlier caller deadline only bounds that call's wait and does not
 create a late sample.
 
-Active send-only streams still authenticate and process RTCP feedback.
-PLI/FIR must target the local media SSRC and pass the existing rate limit;
-inbound RTP is discarded without playout. Inactive streams remain skipped.
-When committed media is released, the daemon writes numeric packet, rejection
-and keyframe-request totals to its log without peer identifiers or payloads.
-Early authenticated send-only RTCP reports also provide bounded numeric loss
-and sequence diagnostics. Trusted in-dialog SIP INFO observations report only
-bounded content-type/token classifications. Authenticated RFC 5168 full-picture
-INFO requests use a private, dialog-bound adapter queue. A 200 response confirms
-acceptance; the endpoint dispatches recovery after SIP polling, at most once per
-second. The bounded parser accepts the unqualified full-picture XML structure
-without general XML, entities, attributes or stream selection. Unsupported
-backend keyframe results remain visible. Unsupported refresh preserves intact
-source assembly and transmission so the next periodic IDR can reach the peer.
-
-The foreground loop keeps a 20 ms idle ceiling and services active video within
-1 ms, shortening waits further for queued RTP/DTMF and actionable receive
-playout. Reorder holds prevent overdue timestamps from causing a spin. RTP
-transmission preserves its scheduled cadence across brief delays, with catch-up
-limited to four video packets and two audio packets per poll. DTMF and the
-public strict-spacing queue API retain their original pacing.
-RTSP UDP drains process at most eight datagrams per channel before moving on.
-Each RTP socket requests a bounded 256 KiB receive buffer for camera bursts;
-RTCP sockets and system-wide buffer settings are unchanged.
-Expired source-packet gaps discard partial H.264 assembly. Valid orphan
-fragments are dropped, and a new fragment start can recover the assembly.
-Sequence jumps beyond the reorder window wait for the configured jitter
-deadline before resynchronizing. Buffered frames remain queued until the
-consumer has read the preceding frame. Malformed payloads, incompatible
-profiles and resource-limit failures retain their error handling.
-After a valid IDR establishes synchronization, dependent frames are delivered.
-Packet loss, changed parameter sets, reconnect or a keyframe request clears
-synchronization until another valid IDR arrives.
-The native reader refreshes its RTSP session with an empty `GET_PARAMETER`
-request at most ten seconds apart, using the advertised session timeout.
-Only one refresh may be pending; a missing or invalid reply enters bounded
-reconnect recovery while malformed media retains its existing error handling.
-Media continues to drain while a refresh response is pending.
-Eligible RTP/RTCP sockets also wake control and PJSIP waits. PJSIP observes
-owned duplicate descriptors through one-byte asynchronous peek operations;
-callbacks only signal readiness, leaving the media session as the sole packet
-consumer. Registration or arm failure retains the 20 ms bounded polling path.
-
-Outbound H.264 access units are admitted atomically. The daemon preflights the
-complete packet and byte requirement, builds private queue entries, and links
-the batch only after every allocation succeeds. A rejected access unit leaves
-the existing backlog and RTP sequence unchanged. The historical
-`video_queue_frames` configuration name remains compatible and counts RTP
-packets, not decoded frames or H.264 access units.
-
-Control peers are authorized on acceptance and retained in nonblocking slots
-with an absolute one-second deadline. The runtime uses eight slots (maximum 64).
-Each poll accepts at most one connection and rotates service among ready
-clients; blocked responses remain bounded and every retained descriptor closes
-on expiry or destruction.
-
 Runtime dependency direction is:
 
 ```text
@@ -149,6 +102,77 @@ endpoint -> renderer adapter -> fake fixture output or target renderer seam
 Bounded diagnostics recognize an established SIP call even when registration is
 disabled for direct CRC. This signaling check does not certify remote media
 reception or renderer readiness.
+
+Active send-only streams still authenticate and process RTCP feedback. PLI/FIR
+must target the local media SSRC and pass the existing rate limit; inbound RTP
+is discarded without playout. Inactive streams remain skipped. When committed
+media is released, the daemon writes numeric packet, rejection and
+keyframe-request totals to its log without peer identifiers or payloads. Early
+authenticated send-only RTCP reports also provide bounded numeric loss and
+sequence diagnostics.
+
+Trusted in-dialog SIP INFO observations report only bounded content-type/token
+classifications. Authenticated RFC 5168 full-picture INFO requests use a
+private, dialog-bound adapter queue. A 200 response confirms acceptance; the
+endpoint dispatches recovery after SIP polling, at most once per second. The
+bounded parser accepts the unqualified full-picture XML structure without
+general XML, entities, attributes or stream selection. Unsupported backend
+keyframe results remain visible. Unsupported refresh preserves intact source
+assembly and transmission so the next periodic IDR can reach the peer.
+
+Outgoing endpoint offers advertise H.264 PLI, FIR, and generic NACK. The
+selected codec's feedback capabilities are intersected with the answer,
+including independent transmit and receive payload numbers. Generic NACK enables
+a bounded 500 ms cache of successfully sent RTP wire packets; repairs reuse the
+original protected bytes, have packet and byte budgets, and never relax SRTP
+replay checks. Target or key changes clear the cache. PLI and FIR are targeted
+and rate limited; repeated FIR sequence numbers do not trigger repeated
+refreshes. The native RTSP backend preserves its running stream when immediate
+refresh is unsupported and waits for the encoder's periodic IDR.
+
+Authenticated TMMBR requests are parsed and retained internally as requested
+limits. Live OEM bitrate control is not yet available, so the endpoint does not
+advertise TMMBR support or acknowledge an unapplied rate. Changing the OEM
+preset remains an operator action between calls; packet pacing does not change
+the encoder's bitrate.
+
+The foreground loop keeps a 20 ms idle ceiling and services active video within
+1 ms, shortening waits further for queued RTP/DTMF and actionable receive
+playout. Reorder holds prevent overdue timestamps from causing a spin. RTP
+transmission preserves its scheduled cadence across brief delays, with catch-up
+limited to four video packets and two audio packets per poll. DTMF and the
+public strict-spacing queue API retain their original pacing. RTSP UDP drains
+process at most eight datagrams per channel before moving on. Each RTP socket
+requests a bounded 256 KiB receive buffer for camera bursts; RTCP sockets and
+system-wide buffer settings are unchanged.
+
+Expired source-packet gaps discard partial H.264 assembly. Valid orphan
+fragments are dropped, and a new fragment start can recover the assembly.
+Sequence jumps beyond the reorder window wait for the configured jitter deadline
+before resynchronizing. Buffered frames remain queued until the consumer has
+read the preceding frame. Malformed payloads, incompatible profiles and
+resource-limit failures retain their error handling. After a valid IDR
+establishes synchronization, dependent frames are delivered. Packet loss,
+changed parameter sets, reconnect or a keyframe request clears synchronization
+until another valid IDR arrives.
+
+The native reader refreshes its RTSP session with an empty `GET_PARAMETER`
+request at most ten seconds apart, using the advertised session timeout. Only
+one refresh may be pending; a missing or invalid reply enters bounded reconnect
+recovery while malformed media retains its existing error handling. Media
+continues to drain while a refresh response is pending.
+
+Eligible RTP/RTCP sockets also wake control and PJSIP waits. PJSIP observes
+owned duplicate descriptors through one-byte asynchronous peek operations;
+callbacks only signal readiness, leaving the media session as the sole packet
+consumer. Registration or arm failure retains the 20 ms bounded polling path.
+
+Outbound H.264 access units are admitted atomically. The daemon preflights the
+complete packet and byte requirement, builds private queue entries, and links
+the batch only after every allocation succeeds. A rejected access unit leaves
+the existing backlog and RTP sequence unchanged. The historical
+`video_queue_frames` configuration name remains compatible and counts RTP
+packets, not decoded frames or H.264 access units.
 
 ## Build
 
@@ -299,14 +323,15 @@ The precedence is:
 
 There is no generic environment-variable configuration layer. Environment
 variables that enable local or authorized RTSP are additional execution gates,
-not configuration substitutes.
-For a regional Zoom or Zoom-X room connector, optional `sip.crc_address`
-selects an operator-provided public IPv4 address on TLS port 5061. Leave it empty
-for ordinary `zoomcrc.com` DNS routing. The SIP destination and certificate
-identity remain `zoomcrc.com`; the numeric route still passes peer authorization.
-The setting requires the direct profile, public networking, TLS and required SRTP.
-It is static configuration and requires a service restart. Remove it before
-rolling back to a binary that predates this setting.
+not configuration substitutes. For a regional Zoom or Zoom-X room connector,
+optional `sip.crc_address` selects an operator-provided public IPv4 address on
+TLS port 5061. Leave it empty for ordinary `zoomcrc.com` DNS routing. The SIP
+destination and certificate identity remain `zoomcrc.com`; the numeric route
+still passes peer authorization.
+
+The setting requires the direct profile, public networking, TLS and required
+SRTP. It is static configuration and requires a service restart. Remove it
+before rolling back to a binary that predates this setting.
 
 The physical launcher also supplies `AULA_SIPD_DNS_SERVERS`, a bounded list of
 up to three comma-separated IPv4 DHCP nameservers, before dropping privileges.
@@ -318,22 +343,22 @@ refreshes the list from DHCP state, without changing vendor directory permission
 
 A synchronous initial call failure records its status and releases the call so
 that another originate request can be attempted; it does not leave the console
-stuck in the resolving state.
-If preparation of an automatic retry fails, the call terminates with that
-error and no further retry is scheduled. The daemon keeps serving local control,
-and an operator can start a fresh call. This does not suppress SIP-adapter,
-clock, or unexpected call-state errors.
+stuck in the resolving state. If preparation of an automatic retry fails, the
+call terminates with that error and no further retry is scheduled. The daemon
+keeps serving local control, and an operator can start a fresh call. This does
+not suppress SIP-adapter, clock, or unexpected call-state errors.
+
 Native SIP failures also emit an immediately flushed `sip-stage` line on
 standard error, with a fixed operation label, numeric code, and OS error where
-available. Resolver preparation, hostname lookup, transport acquisition,
-dialog setup, session timers, and initial INVITE sends have distinct labels.
-These lines omit destinations, SIP messages, and credentials. Numeric peers
-retain their actual address length when passed into PJLIB, so socket conversion
-does not trigger a second hostname lookup.
-Dialog reauthorization retains its pinned address when that exact address and
-port still appear anywhere in the current DNS answer set. A different answer
-order therefore does not invalidate the socket; an absent peer, changed port,
-or denied network scope still fails closed.
+available. Resolver preparation, hostname lookup, transport acquisition, dialog
+setup, session timers, and initial INVITE sends have distinct labels. These
+lines omit destinations, SIP messages, and credentials. Numeric peers retain
+their actual address length when passed into PJLIB, so socket conversion does
+not trigger a second hostname lookup. Dialog reauthorization retains its pinned
+address when that exact address and port still appear anywhere in the current
+DNS answer set. A different answer order therefore does not invalidate the
+socket; an absent peer, changed port, or denied network scope still fails
+closed.
 
 The compiled media-security default is `prefer_srtp`. The inert example selects
 `plain_compat` because it describes an isolated private-lab fixture. Public Zoom
@@ -393,19 +418,3 @@ before retaining output.
 - [Zoom reference refresh](docs/governance/zoom-reference-refresh.md)
 - [ARM toolchain and ABI boundary](docs/arm/toolchain-sysroot-abi.md)
 - [Repository architecture](../../docs/ARCHITECTURE.md)
-
-Outgoing endpoint offers advertise H.264 PLI, FIR, and generic NACK. The selected
-codec's feedback capabilities are intersected with the answer, including
-independent transmit and receive payload numbers. Generic NACK enables a bounded
-500 ms cache of successfully sent RTP wire packets; repairs reuse the original
-protected bytes, have packet and byte budgets, and never relax SRTP replay
-checks. Target or key changes clear the cache. PLI and FIR are targeted and rate
-limited; repeated FIR sequence numbers do not trigger repeated refreshes. The
-native RTSP backend preserves its running stream when immediate refresh is
-unsupported and waits for the encoder's periodic IDR.
-
-Authenticated TMMBR requests are parsed and retained internally as requested
-limits. Live OEM bitrate control is not yet available, so the endpoint does not
-advertise TMMBR support or acknowledge an unapplied rate. Changing the OEM
-preset remains an operator action between calls; packet pacing does not change
-the encoder's bitrate.

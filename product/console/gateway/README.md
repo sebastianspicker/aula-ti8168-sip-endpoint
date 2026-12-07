@@ -7,13 +7,13 @@ revision 1: `{"revision":1,"ok":true,"data":...}` or
 
 ## Module map
 
-`gateway.h` is the only header other components may include; `gateway_internal.h`
-is the interface shared by the modules below, and nothing outside this
-directory may include it. Each module below is its own translation unit, compiled and linked separately
-(`gateway/sources.mk`, read via `make -s -C product/console print-gateway-sources`);
-`fastcgi_main.c`, `fastcgi_request.c`, and `fastcgi_preview.c` are additional,
-independent translation units that use only the public `gateway.h`/`fastcgi_*.h`
-interfaces.
+`gateway.h` is the only header other components may include.
+`gateway_internal.h` is the interface shared by the modules below, and nothing
+outside this directory may include it. Each module below is its own translation unit,
+compiled and linked separately (`gateway/sources.mk`, read via
+`make -s -C product/console print-gateway-sources`). `fastcgi_main.c`,
+`fastcgi_request.c`, and `fastcgi_preview.c` are additional, independent
+translation units that use only the public `gateway.h`/`fastcgi_*.h` interfaces.
 
 | Module | Responsibility |
 | --- | --- |
@@ -44,12 +44,13 @@ interfaces.
 | `gateway_log.c` | Bounded, redacted per-request log (see "Request log" below) |
 
 Request handling uses a state mutex and separate serialized read and mutation
-control lanes. At most one read and one mutation exchange may run concurrently. Bounded
-transactions retain copied requests and principals across I/O, then recheck
-session lifetime, token grace, CSRF, account permissions, and idempotency before
-dispatch. Monotonic elapsed time advances request timestamps while waiting.
-Local routes and the read lane can progress during mutation I/O. Issued commands may finish after
-revocation, with stale cookies and session-bound exports suppressed.
+control lanes. At most one read and one mutation exchange may run concurrently.
+Bounded transactions retain copied requests and principals across I/O, then
+recheck session lifetime, token grace, CSRF, account permissions, and
+idempotency before dispatch. Monotonic elapsed time advances request timestamps
+while waiting. Local routes and the read lane can progress during mutation I/O.
+Issued commands may finish after revocation, with stale cookies and
+session-bound exports suppressed.
 
 | Route | Method | Role | LSZ1/schema |
 | --- | --- | --- | --- |
@@ -73,92 +74,102 @@ revocation, with stale cookies and session-bound exports suppressed.
 | `/diagnostics/metrics` | GET | admin | read-only opcode 10; strict revision-1 reset/streams/poll counters, independent of legacy status |
 | `/diagnostics/tests` | POST | admin | opcode 7; requires the exact `{}` body and returns the bounded live diagnostic result |
 
-Settings mutations accept revision, profile, and media. Legacy TLS fields remain
-accepted but their claim is ignored; updated clients omit the field. The daemon
-projects transport policy as `required` or `not_required`. Certificate status is
-always “Not observed,” including when an older backend supplies `verified`.
-
-The daemon validates a complete candidate while idle and commits its owner-only
-settings file through a synced temporary file and atomic rename. Rename publishes
-the settings and revision. Pre-rename failures preserve the old state; a later
-parent-directory sync failure returns `503 PERSISTENCE_UNCERTAIN` with the new
-state authoritative. The gateway retains that exact uncertainty response for
-idempotent replay. Stale revisions return `409 REVISION_CONFLICT`. Status,
-diagnostics, event, metrics, and empty settings reads are never served from
-the daemon's mutation deduplication cache. This
-contract does not establish target-filesystem power-loss durability.
-
-The diagnostics status response
-issues a session-bound opaque export ID; its export route re-fetches and
-revalidates the redacted status projection, expires with the session-bound
-lease, and never serializes credentials or dialing secrets. Repeated diagnostics
-refreshes retain the current unexpired ID and extend its lease, so polling cannot
-invalidate an export action already rendered by the browser. Video, audio-mute,
-keyframe, and layout controls are live opcode-5 operations against an
-established committed media session. The Zoom layout action emits the official
-SIP Video Interop `1`, then `1` RFC 4733 sequence. `POST /diagnostics/tests` is a non-mutating opcode
-7 query protected by the same admin, Origin, CSRF, and idempotency boundaries.
-It returns 200 once the daemon ran the bounded query, including when hardware
-checks are `unavailable` or `not_ready`. Its fixed, duplicate-rejecting backend
-schema contains an overall state and the five state-only checks
-`configuration`, `sip_control`, `media_readiness`, `tls_profile_policy`, and
-`renderer_truth`; it accepts no paths, credentials, identifiers, or arbitrary
-diagnostic detail. Renderer truth is `unavailable` until a dedicated runtime
-health interface exists, and media/overall hardware readiness never claim a
-pass from synthetic execution. `GET /diagnostics` remains a separately shaped opcode
-1 status projection. Typed LSZ1 originate, DTMF, hangup, media-control,
-credential-update, and event-snapshot routes remain separate daemon operations;
-a successful gateway exchange and local proxy registration are not provider-issued credential,
-public Zoom, SRTP, or hardware acceptance.
-
 All protected routes require the configured Origin policy. `allowed_origin` may
 be an exact static HTTPS origin or `device`. The `device` policy derives the
 exact numeric HTTPS origin for each request from nginx's `SERVER_ADDR` and
 `SERVER_PORT` FastCGI parameters, so a DHCP address change does not require a
 policy rewrite. A `localhost` origin is accepted only when `SERVER_ADDR` is a
 loopback address. The gateway never derives this decision from `HTTP_HOST` or a
-forwarding header. Mutations additionally require CSRF and a bounded idempotency
-key. Each retained key is bound to the
-HTTP method and SHA-256 of the validated canonical JSON body; an exact replay
-returns its retained response, while reuse for different content fails with
-`409 IDEMPOTENCY_CONFLICT`. The gateway derives a stable opaque LSZ1 request ID
-from the session, route, and idempotency key. `sipd` retains bounded completed
-command replies before delivery and binds them to a per-daemon keyed 128-bit
-request fingerprint, so a dropped reply can be retried without retaining a
-plaintext secret-bearing request or executing a completed command twice. The
-cache is deliberately bounded and volatile across daemon restarts. Schemas reject duplicate/unknown keys and
-non-object values. Sessions are 256-bit random values retained as
-server-side SHA-256 hashes, capped at four concurrent sessions, idle-expire in
-15 minutes, absolute-expire in eight hours, and rotate after 7.5 minutes, so an
-active browser receives a renewed 15-minute cookie before the old one lapses. Up to
-eight prior token hashes remain valid for a bounded 60-second delivery grace, and a rotated
-cookie is retained when downstream route processing returns an error. Cookies
-are always `Secure; HttpOnly; SameSite=Strict; Path=/zoom/`. Cookie parsing accepts
-only exact semicolon-delimited `aula_session` pairs and rejects duplicates;
-unrelated cookie names and values cannot supply a session token. One account
-holds at most two live sessions: a further login replaces that account's
-oldest session. Otherwise a new login takes a free or expired slot, then the
-account's own oldest session, then the least-recently-seen session whose role
-is lower than or equal to its own, so a viewer login can never evict an
-operator or admin session. When every slot holds another account's live
+forwarding header.
+
+Mutations additionally require CSRF and a bounded idempotency key. Each retained
+key is bound to the HTTP method and SHA-256 of the validated canonical JSON
+body; an exact replay returns its retained response, while reuse for different
+content fails with `409 IDEMPOTENCY_CONFLICT`. The gateway derives a stable
+opaque LSZ1 request ID from the session, route, and idempotency key. `sipd`
+retains bounded completed command replies before delivery and binds them to a
+per-daemon keyed 128-bit request fingerprint, so a dropped reply can be retried
+without retaining a plaintext secret-bearing request or executing a completed
+command twice. The cache is deliberately bounded and volatile across daemon
+restarts. Schemas reject duplicate/unknown keys and non-object values.
+
+Sessions are 256-bit random values retained as server-side SHA-256 hashes. They
+are capped at four concurrent sessions, idle-expire in 15 minutes,
+absolute-expire in eight hours, and rotate after 7.5 minutes, so an active
+browser receives a renewed 15-minute cookie before the old one lapses. Up to
+eight prior token hashes remain valid for a bounded 60-second delivery grace,
+and a rotated cookie is retained when downstream route processing returns an
+error. Cookies are always `Secure; HttpOnly; SameSite=Strict; Path=/zoom/`.
+Cookie parsing accepts only exact semicolon-delimited `aula_session` pairs and
+rejects duplicates; unrelated cookie names and values cannot supply a session
+token.
+
+One account holds at most two live sessions: a further login replaces that
+account's oldest session. Otherwise a new login takes a free or expired slot,
+then the account's own oldest session, then the least-recently-seen session
+whose role is lower than or equal to its own, so a viewer login can never evict
+an operator or admin session. When every slot holds another account's live
 higher-role session the login (after a correct password) is refused with
 `503 SESSION_LIMIT`.
 
-Passwords use PBKDF2-HMAC-SHA256 with exactly 600000 iterations, a 16-byte
-salt, and a 32-byte output. Login and bootstrap spend that work only after
+Passwords use PBKDF2-HMAC-SHA256 with exactly 600000 iterations, a 16-byte salt,
+and a 32-byte output. Login and bootstrap spend that work only after
 application-side source, global, and account token budgets (checked in that
 order, so a refused source never allocates an account bucket) admit the request;
 429 responses carry `Retry-After`. The account and source tables hold 16 buckets
 each; when full, only a fully refilled bucket (no penalty), the one refilled
 longest ago, is evicted, and if every bucket is still penalised the attempt is
-refused with the same 429, so cycling keys cannot reset a budget. The FastCGI adapter accepts the source only
-from nginx's `AULA_CLIENT_ID` parameter, not client JSON or forwarding headers.
+refused with the same 429, so cycling keys cannot reset a budget. The FastCGI
+adapter accepts the source only from nginx's `AULA_CLIENT_ID` parameter, not
+client JSON or forwarding headers.
+
 Credential failures perform the same PBKDF2 work for configured and absent
 accounts. Login snapshots credentials and their revision under the state mutex,
 reserves the single hashing slot, then performs PBKDF2 outside that mutex. An
 occupied slot returns the existing rate-limit response. After hashing, account
-and credential revision revalidation prevents a changed account from receiving
-a session; secret buffers are cleansed on all completion paths.
+and credential revision revalidation prevents a changed account from receiving a
+session; secret buffers are cleansed on all completion paths.
+
+Settings mutations accept revision, profile, and media. Legacy TLS fields remain
+accepted but their claim is ignored; updated clients omit the field. The daemon
+projects transport policy as `required` or `not_required`. Certificate status is
+always “Not observed,” including when an older backend supplies `verified`.
+
+The daemon validates a complete candidate while idle and commits its owner-only
+settings file through a synced temporary file and atomic rename. Rename
+publishes the settings and revision. Pre-rename failures preserve the old state;
+a later parent-directory sync failure returns `503 PERSISTENCE_UNCERTAIN` with
+the new state authoritative. The gateway retains that exact uncertainty response
+for idempotent replay. Stale revisions return `409 REVISION_CONFLICT`. Status,
+diagnostics, event, metrics, and empty settings reads are never served from the
+daemon's mutation deduplication cache. This contract does not establish
+target-filesystem power-loss durability.
+
+The diagnostics status response issues a session-bound opaque export ID. Its
+export route re-fetches and revalidates the redacted status projection, expires
+with the session-bound lease, and never serializes credentials or dialing
+secrets. Repeated diagnostics refreshes retain the current unexpired ID and
+extend its lease, so polling cannot invalidate an export action already rendered
+by the browser.
+
+`POST /diagnostics/tests` is a non-mutating opcode 7 query protected by the same
+admin, Origin, CSRF, and idempotency boundaries. It returns 200 once the daemon
+ran the bounded query, including when hardware checks are `unavailable` or
+`not_ready`. Its fixed, duplicate-rejecting backend schema contains an overall
+state and the five state-only checks `configuration`, `sip_control`,
+`media_readiness`, `tls_profile_policy`, and `renderer_truth`; it accepts no
+paths, credentials, identifiers, or arbitrary diagnostic detail. Renderer truth
+is `unavailable` until a dedicated runtime health interface exists, and
+media/overall hardware readiness never claim a pass from synthetic execution.
+`GET /diagnostics` remains a separately shaped opcode 1 status projection.
+
+Video, audio-mute, keyframe, and layout controls are live opcode-5 operations
+against an established committed media session. The Zoom layout action emits the
+official SIP Video Interop `1`, then `1` RFC 4733 sequence. Typed LSZ1
+originate, DTMF, hangup, media-control, credential-update, and event-snapshot
+routes remain separate daemon operations; a successful gateway exchange and
+local proxy registration are not provider-issued credential, public Zoom, SRTP,
+or hardware acceptance.
 
 The fixed 0600 `gateway.conf` policy is strict JSON and requires
 `allowed_origin`, `control_socket_path`, `account_store_path`, and
@@ -167,17 +178,19 @@ environment secrets. `allowed_origin` is either `device` or one exact HTTPS
 origin; missing or malformed server address/port metadata is rejected only for
 the `device` policy. An optional `control_timeout_milliseconds` may reduce the
 fixed two-second maximum. An optional `bootstrap_code` enables first-account
-bootstrap (below). One monotonic end-to-end deadline covers nonblocking
-connect, complete send, and complete reply; stalled, partial, trailing, or
-truncated LSZ1 traffic closes the socket and becomes `503 BACKEND_UNAVAILABLE`.
-Descriptor-walked no-symlink ancestors and final files are
-checked before policy/account reads. The account/bootstrap, safe-directory,
-and safe recent-reference store uses a 0600
-`openat` temporary file, file fsync, `renameat`, and directory fsync. The Unix
+bootstrap (below).
+
+One monotonic end-to-end deadline covers nonblocking connect, complete send, and
+complete reply; stalled, partial, trailing, or truncated LSZ1 traffic closes the
+socket and becomes `503 BACKEND_UNAVAILABLE`. Descriptor-walked no-symlink
+ancestors and final files are checked before policy/account reads. The Unix
 control socket has the same safe parent/final validation and its connected peer
-must report the configured sipd UID through `SO_PEERCRED` or `getpeereid`.
-LSZ1 replies are duplicate-rejecting JSON with an opcode-specific response
-allowlist, then compactly reserialized before they cross the HTTPS boundary.
+must report the configured sipd UID through `SO_PEERCRED` or `getpeereid`. LSZ1
+replies are duplicate-rejecting JSON with an opcode-specific response allowlist,
+then compactly reserialized before they cross the HTTPS boundary.
+
+The account/bootstrap, safe-directory, and safe recent-reference store uses a
+0600 `openat` temporary file, file fsync, `renameat`, and directory fsync.
 Sessions, CSRF material, and diagnostics export IDs intentionally remain
 memory-only. The bounded v3 store migrates v1/v2 account data without inventing
 directory or recent entries.
@@ -194,16 +207,16 @@ third-party sources. The LSZ1 client reuses the daemon's public
 `aula_sipd/control_protocol.h` directly for the magic, version, opcode enum,
 header size, and frame flags; a gateway-local `GATEWAY_LSZ1_MAX_PAYLOAD`
 enforces the gateway's own tighter payload bound (statically asserted against
-the daemon's wire limit) over network-order flags/request ID/length and
-bounded JSON. These source contracts do not establish a guest deployment or
-live-device result.
+the daemon's wire limit) over network-order flags/request ID/length and bounded
+JSON. These source contracts do not establish a guest deployment or live-device
+result.
 
 For the [TI8168 media board](../../../docs/reference/ti8168-board.md),
 `config/build-gateway-arm.sh` accepts only the explicit reviewed ARM sysroot,
 cross-prefix, and an existing output directory. It links the pinned Jansson,
 OpenSSL, and FastCGI static archives and refuses to read or write beneath the
-repository evidence corpus. Generated output must resolve
-strictly beneath the canonical repository `.work` directory.
+repository evidence corpus. Generated output must resolve strictly beneath the
+canonical repository `.work` directory.
 
 Build the optional worker with
 `make console-fastcgi FCGI_PREFIX=/reviewed/native/fcgi` from the repository
@@ -216,18 +229,20 @@ available only while no account exists and the `gateway.conf` policy carries
 `bootstrap_code`. The key is optional: when it is absent, or once an account
 exists, bootstrap answers `409 BOOTSTRAP_DISABLED`. The value must be a JSON
 string of at least 16 and at most 128 bytes; any other type or length makes the
-whole policy fail to load. It is a shared secret, so keep `gateway.conf` at
-0600, and it is not in `config/aula-console.example.conf` because that file is
-strict JSON and a real code must not be committed. Add it by hand, for example
+whole policy fail to load.
+
+It is a shared secret, so keep `gateway.conf` at 0600. It is not in
+`config/aula-console.example.conf` because that file is strict JSON and a real
+code must not be committed. Add it by hand, for example
 `"bootstrap_code": "replace-with-a-long-random-string"`.
 
 The request body is exactly `{"username", "password", "bootstrap_code"}`; the
 Origin must match, the attempt consumes the same account, source and global
 login budgets, and the code is compared in constant time. A wrong code returns
-`403 BOOTSTRAP_INVALID`. On success (`201`) the account is stored as an admin, the code
-is cleared from memory, bootstrap is disabled, and the operator should remove
-`bootstrap_code` from `gateway.conf`. The route does not itself open a session;
-sign in afterwards through `/auth/login`.
+`403 BOOTSTRAP_INVALID`. On success (`201`) the account is stored as an admin,
+the code is cleared from memory, bootstrap is disabled, and the operator should
+remove `bootstrap_code` from `gateway.conf`. The route does not itself open a
+session; sign in afterwards through `/auth/login`.
 
 ## Request limits and time
 
@@ -235,14 +250,14 @@ Request bodies are limited to 1 KiB: nginx answers larger bodies with `413`
 before they reach the gateway, whose FastCGI buffer is the same size. Request
 time (`aula_gateway_request.now`) comes from a monotonic clock
 (`aula_gateway_clock_seconds`), so session expiry, login budgets and preview
-leases are not disturbed when the device's wall clock is set or steps
-backwards. nginx also limits each source address to 16 concurrent
-connections and closes clients that send headers slower than 5 seconds.
+leases are not disturbed when the device's wall clock is set or steps backwards.
+nginx also limits each source address to 16 concurrent connections and closes
+clients that send headers slower than 5 seconds.
 
 ## Request log
 
-Every request handled by `aula_gateway_handle` writes one line to standard
-error (the service log on the device), for example:
+Every request handled by `aula_gateway_handle` writes one line to standard error
+(the service log on the device), for example:
 
 ```text
 aula-gateway: request method=POST route=/zoom/api/v1/auth/login status=401 code=AUTH_INVALID client=192.0.2.10 ms=412
@@ -250,35 +265,36 @@ aula-gateway: request method=POST route=/zoom/api/v1/auth/login status=401 code=
 
 Lines never contain request bodies, cookies, CSRF tokens, idempotency keys,
 usernames, query strings, or diagnostics export identifiers, and
-request-supplied text is reduced to a fixed character set so it cannot split
-or forge a line. Volume is bounded per minute by three budgets: 30 lines for
-refused or failed requests, 12 lines (about one polling console tab) for
-successful reads, and 120 lines for successful state-changing requests, so
-neither console polling nor a flood of refused requests can hide an admin
-action. The
-first line written in the next minute reports how many lines were
-suppressed. `client` is the nginx-supplied address, present only on the
-login and bootstrap routes. Requests the FastCGI adapter rejects before the
-gateway sees them (oversized or malformed requests) and the preview stream
-are not logged here.
+request-supplied text is reduced to a fixed character set so it cannot split or
+forge a line. `client` is the nginx-supplied address, present only on the login
+and bootstrap routes. Requests the FastCGI adapter rejects before the gateway
+sees them (oversized or malformed requests) and the preview stream are not
+logged here.
+
+Volume is bounded per minute by three budgets: 30 lines for refused or failed
+requests, 12 lines (about one polling console tab) for successful reads, and 120
+lines for successful state-changing requests, so neither console polling nor a
+flood of refused requests can hide an admin action. The first line written in
+the next minute reports how many lines were suppressed.
 
 ## Device companion routes
 
 `GET /zoom/api/v1/device/status` requires a viewer session and exchanges a
-bounded revision-1 message with the privileged device companion. This runs in the
-read lane, independently of SIPD mutations, and rechecks the console session
+bounded revision-1 message with the privileged device companion. This runs in
+the read lane, independently of SIPD mutations, and rechecks the console session
 before releasing the result. The response exposes only recording/streaming
 activity enums; unavailable transport returns `DEVICE_UNAVAILABLE` (503).
 
 Optional policy keys `device_socket_path` and `expected_device_uid` default to
 `/run/aula-device/control.sock` and root (UID 0). A custom socket retains the
 same descriptor-walked ancestor, socket ownership, and connected-peer checks.
+
 Non-root `expected_device_uid` is rejected unless the strict JSON boolean
 `development_device_provider` is explicitly `true`. Development mode prints a
 `WARNING: gateway DEVELOPMENT device provider enabled` line with the expected
-UID on successful configuration. Keep it disabled in deployed policies.
-The override applies to all device-client routes, including credential requests;
-the synthetic provider implements only revision-1 status, so credential and
+UID on successful configuration. Keep it disabled in deployed policies. The
+override applies to all device-client routes, including credential requests; the
+synthetic provider implements only revision-1 status, so credential and
 maintenance requests remain unavailable against it.
 
 For a developer-host provider, create the socket through an external launcher
@@ -286,16 +302,17 @@ under a canonical, private directory such as the checkout's `.work/run/`
 (without symlink ancestors, and with no group/world-writable ancestors). Use its
 absolute path in policy and set the developer's numeric UID explicitly alongside
 `development_device_provider: true`. `/tmp` and `/private/tmp` are deliberately
-unsuitable socket locations: the device client rejects writable ancestors.
-Pass the launcher's listening Unix stream fd to
-`aula-emulator serve-device --fd 3`; the emulator never binds or removes paths.
-The companion server and its root-only device deployment are unchanged.
+unsuitable socket locations: the device client rejects writable ancestors. Pass
+the launcher's listening Unix stream fd to `aula-emulator serve-device --fd 3`;
+the emulator never binds or removes paths. The companion server and its
+root-only device deployment are unchanged.
 
-The gateway links only the client half of the device protocol (`device/client.c`,
-transport, wire framing, strict projected-status validation, and credential *schema*
-validation). The companion's serving loop and its persistent credential store
-(`device/server.c`, `device/credentials_store.c`) link only into
-`aula-device-control`; see the [companion contract](../device/README.md).
+The gateway links only the client half of the device protocol
+(`device/client.c`, transport, wire framing, strict projected-status validation,
+and credential *schema* validation). The companion's serving loop and its
+persistent credential store (`device/server.c`, `device/credentials_store.c`)
+link only into `aula-device-control`; see the
+[companion contract](../device/README.md).
 
 `GET /zoom/api/v1/library` and `/zoom/api/v1/schedule` require viewer access.
 `GET /zoom/api/v1/device/settings` and `/zoom/api/v1/maintenance` require admin
@@ -303,11 +320,12 @@ access. These four workflows return `CAPABILITY_UNAVAILABLE` (501). They are
 explicitly unimplemented, not empty collections. No OEM mutation route or raw
 proxy is registered. See the [companion contract](../device/README.md).
 
-`GET /zoom/api/v1/device/credentials` requires admin and projects only credential
-presence, revision, and connection state. `PUT` requires admin, exact Origin,
-CSRF, and an idempotency key, and accepts username, password, and the revision
-read before editing. The companion persists credentials and bounded deduplication
-receipts atomically. Stale revisions and conflicting operation keys return 409;
-uncertain persistence returns 503 without an automatic retry. Session validation
-runs before companion admission and after I/O. Credential request copies are
-cleansed, and neither credentials nor OEM cookies appear in responses.
+`GET /zoom/api/v1/device/credentials` requires admin and projects only
+credential presence, revision, and connection state. `PUT` requires admin, exact
+Origin, CSRF, and an idempotency key, and accepts username, password, and the
+revision read before editing. The companion persists credentials and bounded
+deduplication receipts atomically. Stale revisions and conflicting operation
+keys return 409; uncertain persistence returns 503 without an automatic retry.
+Session validation runs before companion admission and after I/O. Credential
+request copies are cleansed, and neither credentials nor OEM cookies appear in
+responses.

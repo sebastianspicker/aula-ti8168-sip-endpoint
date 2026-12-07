@@ -130,13 +130,13 @@ Safe templates are committed at:
 - [`product/console/gateway/config/aula-console.example.conf`](product/console/gateway/config/aula-console.example.conf)
 - [`docs/operator/live-build-inputs.example.json`](docs/operator/live-build-inputs.example.json)
 
-Templates are not production configuration. The SIP template names device
-paths; the host copy uses `/tmp/aula-sipd/` (create it with
-`mkdir -m 700 /tmp/aula-sipd`). The SIP template is inert and
-selects plaintext compatibility only for an isolated private-lab profile; the
-daemon's compiled media-security default is `prefer_srtp`. Runtime credentials,
-certificates, device identifiers, captures, and complete firmware artifacts do
-not belong in version control.
+Templates are not production configuration. The SIP template names device paths,
+is inert, and selects plaintext compatibility only for an isolated private-lab
+profile; the daemon's compiled media-security default is `prefer_srtp`. The host
+copy uses `/tmp/aula-sipd/` (create it with `mkdir -m 700 /tmp/aula-sipd`).
+
+Runtime credentials, certificates, device identifiers, captures, and complete
+firmware artifacts do not belong in version control.
 
 All generated build, cache, distribution, report, and live-session state belongs
 under ignored [`.work/`](docs/ARCHITECTURE.md#repository-and-data-boundaries).
@@ -144,10 +144,13 @@ Private payloads, recovered firmware, vendor UI, credentials, and authenticated
 session material are not part of this repository.
 
 Firmware tools require private output directories below `.work`.
-`make emulator-source-check` checks the reviewed emulator source inventory,
-QEMU patch targets and Git index for accidental private artifacts. It also
-runs in `make verify`. Public hardware references and model assumptions are
-listed in the [provenance record](lab/qemu/PROVENANCE.md).
+
+`make emulator-source-check` checks the reviewed emulator source inventory, QEMU
+patch targets and Git index for accidental private artifacts. It also runs in
+`make verify`.
+
+Public hardware references and model assumptions are listed in the
+[provenance record](lab/qemu/PROVENANCE.md).
 
 The physical-target scripts refer to a small number of pre-existing firmware
 paths and readiness interfaces. Those references are integration facts only:

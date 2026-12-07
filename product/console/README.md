@@ -71,6 +71,12 @@ dependency files below `.work`, including transitive private C includes.
 
 No console build target downloads third-party source.
 
+The ARM nginx build operates on a verified source copy under `.work/build/live`.
+The wrapper requires an explicit canonical build directory beneath `.work` and
+reviewed sysroot/compiler inputs outside the evidence corpus. The live build
+leaves the reviewed source tree unchanged and records artifacts from the staged
+copy.
+
 ## Runtime configuration
 
 [`gateway/config/aula-console.example.conf`](gateway/config/aula-console.example.conf)
@@ -82,14 +88,20 @@ address and port, without trusting browser-supplied hostnames. An explicit
 `https://...` value retains the fixed-origin policy. The FastCGI process loads the strict
 policy first and then its account store.
 
-Production nginx configuration is
-[`nginx/nginx.conf`](nginx/nginx.conf). Certificates, keys, account/bootstrap
-state, and runtime policy are operator-owned external files. The QEMU profile
-uses a separate development certificate and must not be treated as trusted
-production TLS. The PCRE-free `/zoom/assets/` prefix serves only Vite's
-content-fingerprinted build directory with immutable caching; the broader
-`/zoom/` location remains non-cacheable. `/zoom` redirects to `/zoom/` using a
-relative URL, preserving the address used by the browser.
+Production nginx configuration is [`nginx/nginx.conf`](nginx/nginx.conf).
+Certificates, keys, account/bootstrap state, and runtime policy are
+operator-owned external files. The QEMU profile uses a separate development
+certificate and must not be treated as trusted production TLS. The PCRE-free
+`/zoom/assets/` prefix serves only Vite's content-fingerprinted build directory
+with immutable caching; the broader `/zoom/` location remains non-cacheable.
+`/zoom` redirects to `/zoom/` using a relative URL, preserving the address used
+by the browser.
+
+Production asset URLs begin with `/zoom/`. Only fingerprinted JavaScript and CSS
+under `/zoom/assets/` receive a one-year immutable cache policy. HTML and
+unversioned files remain `no-store`; both policies preserve the browser security
+headers. Release assembly must retain the referenced asset files alongside its
+HTML, and a release switch must serve the new HTML without a cached index.
 
 ## Authentication and state
 
@@ -100,12 +112,15 @@ and idempotency entries are memory-only. Account, directory, and recent-call
 state uses the gateway's owner-only atomic store.
 
 The four main destinations remain visible for every role. Settings requires an
-administrator before loading protected data. Its groups are Calling, Accounts,
-and Diagnostics. Calling exposes SIP policy and write-only SIP credentials;
-Accounts manages console accounts and shows read-only stored device-credential
-metadata with an unavailable device-connection notice. Diagnostics exports
-download the gateway's redacted JSON response as a local file. The previous
-Zoom interface retains its administrator-only navigation.
+administrator before loading protected data. Its groups are:
+
+- Calling, which exposes SIP policy and write-only SIP credentials;
+- Accounts, which manages console accounts and shows read-only stored
+  device-credential metadata with an unavailable device-connection notice; and
+- Diagnostics, whose exports download the gateway's redacted JSON response as a
+  local file.
+
+The previous Zoom interface retains its administrator-only navigation.
 
 State operations hold a gateway mutex; daemon exchanges hold a separate control
 mutex. Transactions copy bounded requests and principals, recheck authorization,
@@ -128,15 +143,18 @@ Mutations continue when the tab is hidden.
 
 ## Status snapshots and runtime metrics
 
-Calls requests one daemon status snapshot per refresh, plus gateway-local recents,
-directory collections, and authenticated preview metadata. Preview metadata errors
-do not discard a successful call snapshot. Media requests one status snapshot plus authenticated,
-gateway-local preview metadata. Shared browser projections distinguish established SIP signaling, negotiated media
-direction and security, local source-frame reads, and receive rendering. Idle
-stream defaults are not presented as negotiated codecs or security. Send-only
-streams do not require a receive renderer. Source-frame counts do not prove remote
-reception; local preview is independent of the SIP call. A failed refresh marks
-the retained connection snapshot stale. The legacy HTTP routes remain supported.
+Calls requests one daemon status snapshot per refresh, plus gateway-local
+recents, directory collections, and authenticated preview metadata. Preview
+metadata errors do not discard a successful call snapshot. Media requests one
+status snapshot plus authenticated, gateway-local preview metadata.
+
+Shared browser projections distinguish established SIP signaling, negotiated
+media direction and security, local source-frame reads, and receive rendering.
+Idle stream defaults are not presented as negotiated codecs or security.
+Send-only streams do not require a receive renderer. Source-frame counts do not
+prove remote reception; local preview is independent of the SIP call. A failed
+refresh marks the retained connection snapshot stale. The legacy HTTP routes
+remain supported.
 
 Diagnostics displays current call state separately from bounded readiness checks.
 The legacy literal version value `1` is not presented as a release version.
@@ -150,15 +168,3 @@ with the media session. Audio access-unit drops are zero; shared backend counter
 are repeated on both streams. Poll late count and maximum lateness in milliseconds
 reset with the process. All counters saturate at 2147483647. An older daemon's
 unsupported response affects only this panel and leaves legacy status intact.
-
-Production asset URLs begin with `/zoom/`. Only fingerprinted JavaScript and CSS
-under `/zoom/assets/` receive a one-year immutable cache policy. HTML and
-unversioned files remain `no-store`; both policies preserve the browser security
-headers. Release assembly must retain the referenced asset files alongside its
-HTML, and a release switch must serve the new HTML without a cached index.
-
-The ARM nginx build operates on a verified source copy under `.work/build/live`.
-The wrapper requires an explicit canonical build directory beneath `.work` and
-reviewed sysroot/compiler inputs outside the evidence corpus. The live build
-leaves the reviewed source tree unchanged and records artifacts from the staged
-copy.

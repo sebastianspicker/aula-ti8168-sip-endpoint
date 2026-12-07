@@ -16,14 +16,15 @@ The live payload is built for the fixed runtime selector
 journal, and recovery state remain under `/var/lib/cbox/aula-ti8168-sip-endpoint`; controlled
 binds expose only the required state below `/run`.
 
-The installer requires the separately managed root-SSH identity overlay and
-its recovery contract. It adds dedicated non-login service identities through
-that managed mechanism and maintains a separate owned group overlay. It never
-rewrites the root password database, unrelated cron rows, or the vendor
-firmware root. Project removal deliberately preserves the root-SSH substrate.
+The installer requires the separately managed root-SSH identity overlay and its
+recovery contract. It adds dedicated non-login service identities through that
+managed mechanism and maintains a separate owned group overlay. It never
+rewrites the root password database, unrelated cron rows, or the vendor firmware
+root. Project removal deliberately preserves the root-SSH substrate.
 Board-specific access and provisioning are not included. An operator must
 establish and review that prerequisite through an authorized private workflow
 before using these deployment tools.
+
 Install and removal retain recognition of the existing
 `managed-by=open-ls200-root-shell.sh` marker for safe ownership checks and
 cleanup; the marker is not a public provisioning command.
@@ -38,13 +39,14 @@ any contact. Keep this receipt with the reviewed build records.
 Installation records `release-sha256:VERSION:DIGEST` in the root-owned journal
 and installs the trusted verifier at `live-verify-payload.sh`, outside the
 release. Start, rollback, removal service stops, and reboot checks use this
-fixed verifier and the journaled digest before executing release code. A trusted
-installer may atomically replace the fixed verifier only after its replacement
-accepts every owned release against that release's independent journal digest. Legacy
-releases without an independent digest cannot be activated or executed for
-cleanup. Recover those releases through the authorized maintenance workflow
-using an independently retained build receipt; never derive a new trust record
-from an installed candidate manifest.
+fixed verifier and the journaled digest before executing release code.
+
+A trusted installer may atomically replace the fixed verifier only after its
+replacement accepts every owned release against that release's independent
+journal digest. Legacy releases without an independent digest cannot be
+activated or executed for cleanup. Recover those releases through the authorized
+maintenance workflow using an independently retained build receipt; never derive
+a new trust record from an installed candidate manifest.
 
 `install.sh` accepts a complete manifest-verified payload and creates an
 immutable versioned release. It validates object type, mode, hash, ownership,
@@ -74,13 +76,21 @@ The target verifier rejects special, writable, symlinked, or unlisted files.
 
 ## Start and autostart
 
-Services start in privileged companion, daemon, gateway, nginx order and stop
-in reverse order. The companion retains its protected credentials and jobs in
-the persistent device state directory across replacement and rollback. The
-fixed vendor readiness helper runs once for each start attempt. There is no
+Services start in privileged companion, daemon, gateway, nginx order and stop in
+reverse order. The companion retains its protected credentials and jobs in the
+persistent device state directory across replacement and rollback. The fixed
+vendor readiness helper runs once for each start attempt. There is no
 environment override for that production gate. A failed start attempts to stop
 every managed component and release the runtime state mount. Stop likewise
 attempts every cleanup step before reporting an aggregate failure.
+
+The physical start profile selects `/usr/bin/ffmpeg` through
+`AULA_SIPD_RECEIVE_MONITOR`. It verifies that this firmware executable is a
+root-owned, non-writable regular executable before starting services. The SIP
+daemon opens and verifies the executable again when spawning bounded receive
+workers under its unprivileged service identity. These workers process incoming
+H.264 and audio for a send/receive call; they do not provide HDMI or speaker
+playback. A missing or unsafe decoder fails the physical start gate.
 
 Autostart requires both the exact owned cron rows and a root-owned enable
 marker recorded in the ownership journal. Installing the rows alone cannot
@@ -186,17 +196,19 @@ sh configure-private-lab.sh --replace-tls \
   --tls-key /absolute/private/replacement.key
 ```
 
-TLS replacement takes the shared live-operation lock, verifies the stopped
-PID, executable, socket, autostart, file-owner, mode, journal, and old-hash
+TLS replacement takes the shared live-operation lock, verifies the stopped PID,
+executable, socket, autostart, file-owner, mode, journal, and old-hash
 contracts, then durably stages both the replacement pair and recovery copies of
 the old pair. Its transaction accepts only the recorded old and new hashes at
 each publication cut point. Unexpected bytes stop recovery without overwriting
-them. The command leaves services stopped and autostart disabled; the operator
-must use `live-start.sh start`, verify `live-start.sh health`, and enable
-autostart separately when authorized. An interrupted replacement retains its
-transaction and blocks removal until this command validates and completes the
-recorded state. Recovery paths are temporary transaction evidence and never
-become persistent ownership-journal entries.
+them.
+
+The command leaves services stopped and autostart disabled; the operator must
+use `live-start.sh start`, verify `live-start.sh health`, and enable autostart
+separately when authorized. An interrupted replacement retains its transaction
+and blocks removal until this command validates and completes the recorded
+state. Recovery paths are temporary transaction evidence and never become
+persistent ownership-journal entries.
 
 ## Rollback and removal
 
@@ -227,13 +239,15 @@ sh /var/lib/cbox/aula-ti8168-sip-endpoint/live-remove.sh --purge-owned-state
 ```
 
 Missing, duplicate, malformed, unowned, changed, or unexpected state fails
-closed. `install.sh` always creates `device/` (job store, OEM credentials, service
-log). The purge refuses to start, before deleting anything, while `device/`
-exists; add `--purge-device-state` to remove it. The flag deletes only a
-root-owned 0700 real directory holding exactly the known files (`jobs.json`,
+closed. `install.sh` always creates `device/` (job store, OEM credentials,
+service log). The purge refuses to start, before deleting anything, while
+`device/` exists; add `--purge-device-state` to remove it. The flag deletes only
+a root-owned 0700 real directory holding exactly the known files (`jobs.json`,
 `jobs.pending`, `jobs.lock`, `listener.lock`, `oem-credentials.json`,
-`oem-credentials.pending`, `service.log`) and rejects anything else. Do not delete preserved paths manually. Neither removal mode removes
-the separately owned root-SSH substrate, so a successful project purge is not
+`oem-credentials.pending`, `service.log`) and rejects anything else.
+
+Do not delete preserved paths manually. Neither removal mode removes the
+separately owned root-SSH substrate, so a successful project purge is not
 restoration of the original device security posture.
 
 ### Migrating a device installed before the service-ID fix
@@ -274,11 +288,3 @@ Do not use `find -uid 1000` to find files to re-own: UID 1000 is also a
 pre-existing account, and its files must keep their owner.
 
 Physical acceptance requires the separately authorized campaign.
-
-The physical start profile selects `/usr/bin/ffmpeg` through
-`AULA_SIPD_RECEIVE_MONITOR`. It verifies that this firmware executable is a
-root-owned, non-writable regular executable before starting services. The SIP
-daemon opens and verifies the executable again when spawning bounded receive
-workers under its unprivileged service identity. These workers process incoming
-H.264 and audio for a send/receive call; they do not provide HDMI or speaker
-playback. A missing or unsafe decoder fails the physical start gate.

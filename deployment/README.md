@@ -32,17 +32,20 @@ make package-ti8168 \
 
 `build-payload.py` rejects missing, non-regular, non-executable, or symlinked
 inputs. It copies the four services plus the small audited `rename(2)`
-activation helper, UI assets below `ui/zoom` so the nginx `/zoom/` root
-mapping resolves correctly, nginx configuration and `mime.types`, both
-configuration examples, and maintained service files. It rewrites only the
-deployment anchors needed to point the nginx static root, FastCGI executable,
-TLS directory, and gateway account store at the versioned release and
-persistent state. It then writes a hash-and-mode manifest plus the manifest's
-SHA-256 in the adjacent `payload-manifest.sha256` receipt. All build outputs
-must resolve strictly below the repository `.work` directory, while reviewed
-inputs may live outside the repository and never require recovered firmware.
-Keep the receipt with the reviewed build records, separate from the candidate
-runtime tree.
+activation helper, UI assets below `ui/zoom` so the nginx `/zoom/` root mapping
+resolves correctly, nginx configuration and `mime.types`, both configuration
+examples, and maintained service files.
+
+It rewrites only the deployment anchors needed to point the nginx static root,
+FastCGI executable, TLS directory, and gateway account store at the versioned
+release and persistent state. It then writes a hash-and-mode manifest plus the
+manifest's SHA-256 in the adjacent `payload-manifest.sha256` receipt. Keep the
+receipt with the reviewed build records, separate from the candidate runtime
+tree.
+
+All build outputs must resolve strictly below the repository `.work` directory,
+while reviewed inputs may live outside the repository and never require
+recovered firmware.
 
 The privileged device companion (`DEVICE_BINARY`, builder `--device`) is a
 required payload input covered by manifests and build receipts; see the
@@ -55,8 +58,8 @@ same absolute parent directory, rejects a non-symlink destination, uses
 following the old release link and platform-specific `mv -h` behavior.
 
 The shipped runtime creates separate `aula-web`, `aula-gateway`, and
-`aula-sip` identities. Only `aula-sip` joins the two media groups. It is a
-dispatch contract, not embedded production web, gateway, or SIP software: it
+`aula-sip` identities. Only `aula-sip` joins the two media groups. The shipped
+runtime is a dispatch contract, not embedded production web, gateway, or SIP software: it
 accepts no command text from environment variables and executes only fixed,
 version-owned component paths and fixed configuration paths.
 
@@ -93,17 +96,18 @@ validation evidence for the current synthetic machine model.
 ## Physical target lifecycle
 
 Physical-target deployment lives in
-[`targets/ti8168/`](targets/ti8168/README.md). It runs only below the
-persistent JFFS2 state root at `/var/lib/cbox/aula-ti8168-sip-endpoint`, exposed to running
-services through the `/run/aula-state` bind mount, and never writes
-recovered dumps, MTD devices, firmware partitions, or the read-only UBIFS
-root. It shares one fixed ownership-journal grammar (`transaction-records.sh`,
-installed as `live-transaction-records.sh`) between normal and recovery
-passes, validates mutable runtime paths before recording a prepared purge, and
-repeats that validation before deleting state. Empty allowlisted nginx
-temporary directories are accepted; unexpected files or nonempty temporary
-directories stop the purge. The existing journal and `purge-v1` recovery
-phases remain the persistent contract.
+[`targets/ti8168/`](targets/ti8168/README.md). It runs only below the persistent
+JFFS2 state root at `/var/lib/cbox/aula-ti8168-sip-endpoint`, exposed to running
+services through the `/run/aula-state` bind mount, and never writes recovered
+dumps, MTD devices, firmware partitions, or the read-only UBIFS root.
+
+Normal and recovery passes share one fixed ownership-journal grammar
+(`transaction-records.sh`, installed as `live-transaction-records.sh`). The
+profile validates mutable runtime paths before recording a prepared purge, and
+repeats that validation before deleting state. Empty allowlisted nginx temporary
+directories are accepted; unexpected files or nonempty temporary directories
+stop the purge. The existing journal and `purge-v1` recovery phases remain the
+persistent contract.
 
 Physical release verification uses an installer-owned verifier
 (`live-verify-payload.sh`) outside release directories and one independently
@@ -120,12 +124,15 @@ normal startup and health verification; a failed first installation instead
 deactivates its selector.
 
 The physical profile owns configuration and recovery transactions:
-`private-lab-v1`
-publishes initial SIP/TLS state, a separate `private-lab-tls-renew-v1`
-transaction replaces TLS material only while services are stopped, and DHCP
-nameserver handling passes a bounded IPv4 list to the SIP process before
-privileges drop. See [`targets/ti8168/README.md`](targets/ti8168/README.md) for
-the full configuration, rollback, and removal contract.
+
+- `private-lab-v1` publishes initial SIP/TLS state;
+- a separate `private-lab-tls-renew-v1` transaction replaces TLS material only
+  while services are stopped; and
+- DHCP nameserver handling passes a bounded IPv4 list to the SIP process before
+  privileges drop.
+
+See [`targets/ti8168/README.md`](targets/ti8168/README.md) for the full
+configuration, rollback, and removal contract.
 
 Transfer assembly archives the canonical `ti8168` target directory. The
 physical profile installs `live-transaction-records.sh` before its entrypoints

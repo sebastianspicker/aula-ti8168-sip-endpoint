@@ -3,11 +3,13 @@
 `dependency-lock.json` is the single package inventory for the prototype. It
 records the frozen versions and minimal feature boundaries used by the current
 build tooling. The listed official source archives were retrieved and hashed on
-2026-08-26. The 2026-08-27 review date belongs to that earlier dependency
-inventory; its ARM cross-build and recovered-QEMU observations concerned the
-previous product build. Every `arm_closure` entry now marks the current Aula ARM
-build unverified: no approved replacement sysroot or complete cross-build, ABI,
-and QEMU proof has been established. The archive hashes and host results remain
+2026-08-26.
+
+The 2026-08-27 review date belongs to the earlier dependency inventory; its ARM
+cross-build and recovered-QEMU observations concerned the previous product
+build. Every `arm_closure` entry now marks the current Aula ARM build
+unverified: no approved replacement sysroot or complete cross-build, ABI, and
+QEMU proof has been established. The archive hashes and host results remain
 useful, but they do not attest to an Aula release or replace live target-device,
 license, advisory, or Zoom CRC gates.
 
@@ -56,15 +58,16 @@ Release builds consume only explicitly supplied local inputs. They do not
 download or treat a version string as integrity proof. Optional host developer
 lanes acquire explicitly pinned archives:
 
-The opt-in `make sipd-pjsip` developer lane uses
-`scripts/build-pjproject-host.sh` downloads the pjproject archive named in
-`dependency-lock.json`, refuses it unless the recorded SHA-256 matches, applies
-`prepare-pjproject-signaling.sh`, and builds a signaling-only host library set
-below `.work/`. It is a host convenience, not a release or ARM build input.
-`make console-fastcgi-host` similarly acquires and builds FastCGI 2.4.7.
-`make emulator-ui` uses that helper and `scripts/build-nginx-host.sh` to
-build nginx 1.31.4 for the local HTTPS console. Both helpers verify the locked
-archive digest and install only below `.work/build`. Native nginx uses the
+The opt-in `make sipd-pjsip` developer lane runs
+`scripts/build-pjproject-host.sh`, which downloads the pjproject archive named
+in `dependency-lock.json`, refuses it unless the recorded SHA-256 matches,
+applies `prepare-pjproject-signaling.sh`, and builds a signaling-only host
+library set below `.work/`. It is a host convenience, not a release or ARM
+build input. `make console-fastcgi-host` runs `scripts/build-fastcgi-host.sh`
+to acquire and build FastCGI 2.4.7 the same way. `make emulator-ui` runs that
+script and `scripts/build-nginx-host.sh` to build nginx 1.31.4 for the local
+HTTPS console. Both helpers verify the locked archive digest and install only
+below `.work/build`. Native nginx uses the
 host OpenSSL development installation via `pkg-config`; its build receipt
 records source/binary hashes and configure output. These host results do not
 certify the ARM dependency closure.
