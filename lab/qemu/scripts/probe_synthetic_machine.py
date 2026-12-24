@@ -16,7 +16,7 @@ from probe_runtime import (
     probe_wfi_barrier,
     verify_base_registers,
 )
-from probe_support import qtest_command, qtest_only
+from probe_support import qtest_command, qtest_only, recv_line
 
 GPMC = 0x50000000
 GPMC_NAND_COMMAND = GPMC + 0x7C
@@ -64,33 +64,103 @@ def select_page(qtest: object, row: int, column: int = 0) -> None:
 
 def expect_byte(qtest: object, row: int, column: int, expected: int) -> None:
     select_page(qtest, row, column)
-    qtest_command(
-        qtest,
-        f"readb {GPMC_NAND_DATA:#x}",
-        f"OK 0x{expected:016x}",
-    )
+    data_byte(qtest, expected)
 
 
-def status(qtest: object) -> None:
+def data_byte(qtest: object, expected: int) -> None:
+    qtest_command(qtest, f"readb {GPMC_NAND_DATA:#x}", f"OK 0x{expected:016x}")
+
+
+def status(qtest: object, expected: int = 0xC0) -> None:
     command(qtest, 0x70)
-    qtest_command(qtest, f"readb {GPMC_NAND_DATA:#x}", "OK 0x00000000000000c0")
+    data_byte(qtest, expected)
 
 
-def program_byte(qtest: object, row: int, column: int, value: int) -> None:
+def load_byte(qtest: object, row: int, column: int, value: int) -> None:
     command(qtest, 0x80)
     for address_byte in (column, column >> 8, row, row >> 8, row >> 16):
         address(qtest, address_byte)
     qtest_command(qtest, f"writeb {GPMC_NAND_DATA:#x} {value:#x}")
+
+
+def program_byte(qtest: object, row: int, column: int, value: int,
+                 expected_status: int = 0xC0) -> None:
+    load_byte(qtest, row, column, value)
     command(qtest, 0x10)
-    status(qtest)
+    status(qtest, expected_status)
 
 
-def erase_block(qtest: object, row: int) -> None:
+def erase_block(qtest: object, row: int, expected_status: int = 0xC0) -> None:
     command(qtest, 0x60)
     for address_byte in (row, row >> 8, row >> 16):
         address(qtest, address_byte)
     command(qtest, 0xD0)
-    status(qtest)
+    status(qtest, expected_status)
+
+
+def status_before_any_command(qemu: Path, machine: str) -> None:
+    with qtest_only(qemu, machine, "aula-nand-reset-") as qtest:
+        status(qtest)
+
+
+def stale_read_window(qemu: Path, machine: str) -> None:
+    """A read window must not survive into the page that was written last."""
+    low, high = 0, NAND_PAGES_PER_BLOCK
+    for read_row, written_row in ((high, low), (low, high)):
+        for write in (lambda q, row: program_byte(q, row, 0, 0), erase_block):
+            with qtest_only(qemu, machine, "aula-nand-window-") as qtest:
+                select_page(qtest, read_row)
+                write(qtest, written_row)
+                command(qtest, 0x00)
+                data_byte(qtest, 0xFF)
+    # Polling the status in the middle of a page read keeps the position.
+    with qtest_only(qemu, machine, "aula-nand-window-") as qtest:
+        expect_byte(qtest, low, 0, BACKING_MAIN[0])
+        status(qtest)
+        command(qtest, 0x00)
+        data_byte(qtest, BACKING_MAIN[1])
+
+
+def unconfirmed_sequences(qemu: Path, machine: str) -> None:
+    row, other = 0, NAND_PAGES_PER_BLOCK
+    with qtest_only(qemu, machine, "aula-nand-confirm-") as qtest:
+        program_byte(qtest, row, 1, 0)
+        expect_byte(qtest, other, 0, 0x5A)
+        command(qtest, 0x10)  # Program confirm without its setup command.
+        expect_byte(qtest, other, 0, 0x5A)
+        expect_byte(qtest, row, 0, BACKING_MAIN[0])
+        command(qtest, 0xD0)  # Erase confirm without its setup command.
+        expect_byte(qtest, row, 0, BACKING_MAIN[0])
+        load_byte(qtest, row, 0, 0x11)
+        command(qtest, 0x85)  # Random data input is not modelled.
+        command(qtest, 0x10)
+        status(qtest, 0xC1)
+        expect_byte(qtest, row, 0, BACKING_MAIN[0])
+
+
+def parameter_page(qemu: Path, machine: str) -> None:
+    with qtest_only(qemu, machine, "aula-nand-onfi-") as qtest:
+        command(qtest, 0xEC)
+        address(qtest, 0)
+        page = []
+        for _ in range(102):
+            qtest.sendall(f"readb {GPMC_NAND_DATA:#x}\n".encode())
+            page.append(int(recv_line(qtest).removeprefix("OK "), 16))
+        if bytes(page[:4]) != b"ONFI":
+            raise RuntimeError("parameter page signature is missing")
+        # High nibble: column cycles; low nibble: row cycles.
+        if page[101] != 0x23:
+            raise RuntimeError(f"parameter page address cycles are {page[101]:#x}, expected 0x23")
+
+
+def read_only_nand(qemu: Path, machine: str) -> None:
+    with qtest_only(qemu, machine.replace("nand-cow=on", "nand-cow=off"),
+                    "aula-nand-readonly-") as qtest:
+        status(qtest, 0x40)
+        program_byte(qtest, 0, 0, 0, expected_status=0x41)
+        expect_byte(qtest, 0, 0, BACKING_MAIN[0])
+        erase_block(qtest, 0, expected_status=0x41)
+        expect_byte(qtest, 0, 0, BACKING_MAIN[0])
 
 
 def machine_properties(main_path: Path, oob_path: Path) -> str:
@@ -147,6 +217,11 @@ def main() -> int:
             ((0, BACKING_OOB), (NAND_PAGES_PER_BLOCK * NAND_OOB_SIZE, b"\x6b")),
         )
         machine = machine_properties(main_path, oob_path)
+        status_before_any_command(qemu, machine)
+        stale_read_window(qemu, machine)
+        unconfirmed_sequences(qemu, machine)
+        parameter_page(qemu, machine)
+        read_only_nand(qemu, machine)
         exercise_process(qemu, machine, mutate=True)
         exercise_process(qemu, machine, mutate=False)
         adjacent_main_offset = NAND_PAGES_PER_BLOCK * NAND_PAGE_SIZE

@@ -4,7 +4,6 @@
 
 #include <errno.h>
 #include <openssl/crypto.h>
-#include <openssl/rand.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -154,20 +153,16 @@ static char *serialize_account_store(const aula_gateway *gateway) {
   return serialized;
 }
 
+/* One fixed name, so an interrupted save leaves at most one file with password
+ * hashes behind. The next save replaces it. */
 static int create_account_temporary(int parent, const char *name, char temporary[NAME_MAX + 1U]) {
-  unsigned int attempt;
-  temporary[0] = '\0';
-  for (attempt = 0U; attempt < 16U; ++attempt) {
-    uint8_t random[8];
-    char suffix[17];
-    int descriptor;
-    if (RAND_bytes(random, sizeof(random)) != 1 ||
-        !gateway_hex_encode(random, sizeof(random), suffix, sizeof(suffix))) break;
-    if (snprintf(temporary, NAME_MAX + 1U, ".%s.tmp.%s", name, suffix) < 0) break;
-    descriptor = openat(parent, temporary, O_WRONLY | O_CREAT | O_EXCL | AULA_O_NOFOLLOW, 0600);
-    if (descriptor >= 0 || errno != EEXIST) return descriptor;
+  int length = snprintf(temporary, NAME_MAX + 1U, ".%s.pending", name);
+  if (length < 0 || length > NAME_MAX ||
+      (unlinkat(parent, temporary, 0) != 0 && errno != ENOENT)) {
+    temporary[0] = '\0';
+    return -1;
   }
-  return -1;
+  return openat(parent, temporary, O_WRONLY | O_CREAT | O_EXCL | AULA_O_NOFOLLOW, 0600);
 }
 
 static void discard_account_temporary(int parent, int descriptor, const char *temporary) {

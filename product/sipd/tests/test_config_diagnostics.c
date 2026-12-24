@@ -77,14 +77,14 @@ static void test_values_are_never_echoed(void) {
 
 static void test_validation_errors_name_the_setting(void) {
   aula_config_diagnostic diagnostic;
-  /* Parses cleanly; the pid file's parent directory does not exist. */
+  /* Parses cleanly; the settings file's parent directory does not exist. */
   char text[256];
   (void)snprintf(text, sizeof(text),
-                 "[runtime]\nforeground = true\npid_file = %s/missing/aula.pid\n",
+                 "[runtime]\nforeground = true\nsettings_file = %s/missing/s.json\n",
                  test_directory);
   AULA_CHECK(load(text, &diagnostic) != AULA_STATUS_OK);
   AULA_CHECK(diagnostic.line == 0U);
-  AULA_CHECK(strcmp(diagnostic.setting, "runtime.pid_file") == 0);
+  AULA_CHECK(strcmp(diagnostic.setting, "runtime.settings_file") == 0);
   AULA_CHECK(diagnostic.reason != NULL);
 }
 

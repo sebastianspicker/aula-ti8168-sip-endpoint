@@ -114,16 +114,11 @@ static aula_status aula_sip_deadline_after(uint32_t milliseconds, aula_deadline 
   return AULA_STATUS_OK;
 }
 
+/* Our own offers and answers. An answer may refuse sections with port zero, which
+ * only the parser for offers accepts. */
 static aula_status aula_sip_validate_sdp(aula_bytes sdp) {
   aula_sdp_session *session = NULL;
   aula_status status = aula_sdp_parse_offer(sdp, &session);
-  if (status == AULA_STATUS_OK) aula_sdp_session_destroy(session);
-  return status;
-}
-
-static aula_status aula_sip_validate_answer_sdp(aula_bytes sdp) {
-  aula_sdp_session *session = NULL;
-  aula_status status = aula_sdp_parse_answer(sdp, &session);
   if (status == AULA_STATUS_OK) aula_sdp_session_destroy(session);
   return status;
 }
@@ -207,11 +202,6 @@ aula_status aula_sip_adapter_attach_driver(aula_sip_adapter *adapter, aula_sip_d
   if (status != AULA_STATUS_OK) { adapter->driver = NULL; return status; }
   adapter->state = AULA_SIP_ADAPTER_ACTIVE;
   return AULA_STATUS_OK;
-}
-
-aula_status aula_sip_adapter_authorize_resolved_peer(aula_sip_adapter *adapter,
-                                                        const aula_sip_transport_info *peer, int is_fallback) {
-  return aula_sip_authorize_peer(adapter, peer, is_fallback);
 }
 
 aula_status aula_sip_adapter_set_outbound_target(
@@ -319,7 +309,6 @@ static aula_status aula_sip_dialog_status(const aula_sip_dialog *dialog) {
   return AULA_STATUS_OK;
 }
 
-aula_status aula_sip_adapter_send_ack(aula_sip_dialog *dialog) { aula_status s = aula_sip_dialog_status(dialog); if (s != AULA_STATUS_OK) return s; if (!aula_sip_transaction_is_valid(&dialog->last_final) || dialog->last_final.method != AULA_SIP_METHOD_INVITE || dialog->last_final.role != AULA_SIP_TRANSACTION_ROLE_CLIENT || dialog->last_final_status < 200U || dialog->last_final_status >= 300U) return AULA_STATUS_STATE_ERROR; return aula_sip_driver_send_ack(dialog->adapter->driver, dialog->driver_dialog, &dialog->last_final); }
 typedef struct aula_sip_outbound_state {
   uint32_t local_cseq;
   aula_sip_method outbound_method;
@@ -379,31 +368,10 @@ aula_status aula_sip_adapter_send_bye(aula_sip_dialog *dialog) {
   return status;
 }
 
-aula_status aula_sip_adapter_start_reinvite(aula_sip_dialog *dialog, aula_bytes local_sdp) {
-  aula_sip_reinvite_request request;
-  aula_sip_outbound_state saved;
-  aula_status status = aula_sip_dialog_status(dialog);
-  if (status != AULA_STATUS_OK) return status;
-  if (local_sdp.data == NULL || local_sdp.length == 0U || local_sdp.length > AULA_SIPD_MAX_SDP_BYTES) return AULA_STATUS_LIMIT_EXCEEDED;
-  if ((status = aula_sip_validate_sdp(local_sdp)) != AULA_STATUS_OK || (status = aula_sip_deadline_after(dialog->adapter->transaction_timeout_ms, &request.deadline)) != AULA_STATUS_OK) return status;
-  aula_sip_save_outbound_state(dialog, &saved);
-  ++dialog->update.local_cseq;
-  dialog->outbound_method = AULA_SIP_METHOD_REINVITE;
-  (void)memset(&dialog->active_client_transaction, 0, sizeof(dialog->active_client_transaction));
-  request.local_sdp = local_sdp;
-  request.cseq_number = dialog->update.local_cseq;
-  request.max_retransmissions = dialog->adapter->max_retransmissions;
-  status = aula_sip_driver_start_reinvite(dialog->adapter->driver,
-                                           dialog->driver_dialog, &request);
-  if (status != AULA_STATUS_OK && status != AULA_STATUS_END)
-    aula_sip_restore_outbound_state(dialog, &saved);
-  return status;
-}
-
 aula_status aula_sip_adapter_answer_reinvite(aula_sip_dialog *dialog, aula_bytes answer_sdp) {
   aula_status status = aula_sip_dialog_status(dialog);
   if (status != AULA_STATUS_OK) return status;
-  if ((status = aula_sip_validate_answer_sdp(answer_sdp)) != AULA_STATUS_OK) return status;
+  if ((status = aula_sip_validate_sdp(answer_sdp)) != AULA_STATUS_OK) return status;
   if (!dialog->inbound_reinvite_pending) return AULA_STATUS_STATE_ERROR;
   return aula_sip_driver_answer_reinvite(dialog->adapter->driver, dialog->driver_dialog, answer_sdp, &dialog->inbound_reinvite);
 }
@@ -427,6 +395,18 @@ aula_status aula_sip_adapter_reject_reinvite(aula_sip_dialog *dialog, uint16_t s
   return status;
 }
 
+/* The signed request is a new transaction with the next CSeq (RFC 3261 22.2). */
+static void aula_sip_expect_signed_request(aula_sip_dialog *dialog) {
+  ++dialog->digest_attempts;
+  ++dialog->update.local_cseq;
+  (void)memset(&dialog->active_client_transaction, 0,
+               sizeof(dialog->active_client_transaction));
+  if (dialog->outbound_method == AULA_SIP_METHOD_INVITE) {
+    dialog->initial_invite_transaction.handle = NULL;
+    dialog->initial_invite_transaction.cseq_number = dialog->update.local_cseq;
+  }
+}
+
 aula_status aula_sip_adapter_continue_digest(aula_sip_dialog *dialog) {
   uint8_t response_buffer[512];
   aula_mutable_bytes output = {response_buffer, sizeof(response_buffer), 0U};
@@ -437,7 +417,7 @@ aula_status aula_sip_adapter_continue_digest(aula_sip_dialog *dialog) {
   if (dialog->digest_attempts >= dialog->adapter->max_digest_retries) return AULA_STATUS_LIMIT_EXCEEDED;
   status = dialog->adapter->credential_provider(dialog->adapter->credential_context, &dialog->challenge, &output);
   if (status == AULA_STATUS_OK && (output.length == 0U || output.length > output.capacity)) status = AULA_STATUS_INVALID_DATA;
-  if (status == AULA_STATUS_OK) { response.challenge = &dialog->challenge; response.response.data = response_buffer; response.response.length = output.length; response.attempt = dialog->digest_attempts + 1U; status = aula_sip_driver_submit_digest(dialog->adapter->driver, dialog->driver_dialog, &response); if (status == AULA_STATUS_OK) ++dialog->digest_attempts; }
+  if (status == AULA_STATUS_OK) { response.challenge = &dialog->challenge; response.response.data = response_buffer; response.response.length = output.length; response.attempt = dialog->digest_attempts + 1U; status = aula_sip_driver_submit_digest(dialog->adapter->driver, dialog->driver_dialog, &response); if (status == AULA_STATUS_OK) aula_sip_expect_signed_request(dialog); }
   aula_sip_wipe(response_buffer, sizeof(response_buffer));
   return status;
 }
@@ -461,12 +441,6 @@ aula_status aula_sip_adapter_get_registration_status(
   if (adapter->state != AULA_SIP_ADAPTER_ACTIVE || adapter->driver == NULL)
     return AULA_STATUS_UNSUPPORTED;
   return aula_sip_driver_get_registration_status(adapter->driver, out_status);
-}
-
-aula_status aula_sip_dialog_get_update(const aula_sip_dialog *dialog, aula_sip_dialog_update *out_update) {
-  if (dialog == NULL || out_update == NULL || dialog->adapter == NULL) return AULA_STATUS_INVALID_ARGUMENT;
-  *out_update = dialog->update;
-  return AULA_STATUS_OK;
 }
 
 void aula_sip_dialog_destroy(aula_sip_dialog *dialog) { if (dialog != NULL) { if (dialog->adapter != NULL) aula_sip_adapter_forget_picture_fast_update_dialog(dialog->adapter, dialog); if (dialog->adapter != NULL && dialog->retired == 0) { (void)aula_sip_driver_abort_dialog(dialog->adapter->driver, dialog->driver_dialog); aula_sip_driver_destroy_dialog(dialog->adapter->driver, dialog->driver_dialog); dialog->retired = 1; } aula_sip_unlink_dialog(dialog); aula_sip_wipe(dialog, sizeof(*dialog)); free(dialog); } }

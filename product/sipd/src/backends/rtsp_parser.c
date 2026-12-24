@@ -69,6 +69,8 @@ typedef struct rtsp_response_headers {
   int cseq_seen;
   int session_seen;
   int session_timeout_seen;
+  const uint8_t *transport;
+  size_t transport_length;
 } rtsp_response_headers;
 
 static int span_is(const uint8_t *value, size_t length, const char *expected) {
@@ -227,6 +229,14 @@ static aula_status parse_response_header_line(const uint8_t *line, size_t length
   if (header_is(line, length, "content-length")) {
     return parse_response_content_length(line, length, headers);
   }
+  if (header_is(line, length, "transport")) {
+    size_t start = strlen("transport") + 1U;
+    if (headers->transport != NULL) return AULA_STATUS_OK;
+    while (start < length && line[start] == ' ') start++;
+    headers->transport = line + start;
+    headers->transport_length = length - start;
+    return AULA_STATUS_OK;
+  }
   if (header_is(line, length, "cseq")) return parse_response_cseq(line, length, headers, message);
   if (header_is(line, length, "session"))
     return parse_response_session(line, length, headers, message);
@@ -273,6 +283,13 @@ static aula_status parse_response(aula_rtsp_stream_parser *parser,
   out_message->body.length = headers.content_length;
   parser->session_timeout_seconds = headers.session_timeout_seconds;
   parser->session_timeout_present = headers.session_timeout_seen;
+  parser->transport[0] = '\0';
+  if (headers.transport != NULL &&
+      headers.transport_length < sizeof(parser->transport)) {
+    /* nosemgrep */ /* Flawfinder: ignore - length bounded */
+    (void)memcpy(parser->transport, headers.transport, headers.transport_length);
+    parser->transport[headers.transport_length] = '\0';
+  }
   parser->consumed = header_length + headers.content_length;
   parser->message_active = 1;
   return AULA_STATUS_OK;
@@ -305,7 +322,9 @@ aula_status aula_rtsp_stream_parser_push(aula_rtsp_stream_parser *parser,
   if (parser->buffer[0] != '$') return parse_response(parser, out_message);
   if (parser->length < 4U) return AULA_STATUS_AGAIN;
   payload_length = ((size_t)parser->buffer[2] << 8U) | (size_t)parser->buffer[3];
-  if (parser->buffer[1] > 3U || payload_length == 0U ||
+  if (parser->buffer[1] >
+          (parser->channel_limit > 3U ? parser->channel_limit : 3U) ||
+      payload_length == 0U ||
       payload_length > AULA_SIPD_MAX_RTP_PACKET_BYTES) return AULA_STATUS_INVALID_DATA;
   if (payload_length > parser->length - 4U) return AULA_STATUS_AGAIN;
   out_message->kind = AULA_RTSP_MESSAGE_INTERLEAVED_RTP;
@@ -392,12 +411,6 @@ static int rtsp_authorized_address(const uint8_t address[4]) {
   return address[0] == 169U && address[1] == 254U;
 }
 
-int aula_rtsp_ipv4_literal_matches(const char *value, const uint8_t address[4]) {
-  uint8_t parsed[4];
-  return parse_canonical_ipv4(value, parsed) && address != NULL &&
-      memcmp(parsed, address, sizeof(parsed)) == 0;
-}
-
 static int parse_rtsp_uri_host(const char **cursor, uint8_t out_address[4]) {
   const char *start = *cursor;
   size_t length;
@@ -459,15 +472,6 @@ aula_status aula_rtsp_parse_authorized_uri(const char *uri,
   (void)memcpy(out_uri->address, authorized_address, sizeof(out_uri->address));
   out_uri->port = (uint16_t)port;
   return AULA_STATUS_OK;
-}
-
-aula_status aula_rtsp_parse_local_uri(const char *uri, aula_rtsp_uri *out_uri) {
-  return aula_rtsp_parse_authorized_uri(uri, "127.0.0.1", out_uri);
-}
-
-aula_status aula_rtsp_local_uri_validate(const char *uri) {
-  aula_rtsp_uri parsed;
-  return aula_rtsp_parse_local_uri(uri, &parsed);
 }
 
 aula_status aula_rtsp_authorized_uri_validate(const char *uri,

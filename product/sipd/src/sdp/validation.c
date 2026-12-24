@@ -60,6 +60,28 @@ aula_status aula_sdp_validate_media(const aula_sdp_stored_media *media,
              AULA_STATUS_OK : AULA_STATUS_UNSUPPORTED;
 }
 
+static int aula_sdp_has_compatible_h264(const aula_sdp_stored_media *media) {
+  size_t index;
+  for (index = 0U; index < media->value.codec_count; ++index) {
+    if (media->codecs[index].kind == AULA_SDP_CODEC_H264 &&
+        aula_sdp_h264_fmtp_is_compatible(media->codecs[index].format_parameters))
+      return 1;
+  }
+  return 0;
+}
+
+/* A remote offer may name several formats, of which one must be usable. */
+aula_status aula_sdp_validate_offer_media(const aula_sdp_stored_media *media,
+                                            int video) {
+  aula_status status;
+  if (!video) return aula_sdp_validate_media(media, 0);
+  status = aula_sdp_validate_media_transport(media);
+  if (status == AULA_STATUS_OK) status = aula_sdp_validate_media_srtp(media);
+  if (status != AULA_STATUS_OK) return status;
+  return aula_sdp_has_compatible_h264(media) ? AULA_STATUS_OK :
+                                               AULA_STATUS_UNSUPPORTED;
+}
+
 static aula_status aula_sdp_validate_declared_payloads(const aula_sdp_stored_media *media) {
   size_t index;
   for (index = 0U; index < 128U; ++index) {
@@ -105,7 +127,6 @@ static int aula_sdp_offer_codec_reason(
     return 5;
   if (!video && !aula_sdp_media_has_kind(media, AULA_SDP_CODEC_PCMU) &&
       !aula_sdp_media_has_kind(media, AULA_SDP_CODEC_PCMA)) return 7;
-  if (video && media->value.codec_count != 1U) return 8;
   return 0;
 }
 
@@ -125,6 +146,8 @@ aula_status aula_sdp_validate_answer_media(
   status = aula_sdp_validate_media_srtp(media);
   if (status != AULA_STATUS_OK) return status;
   if (media->value.codec_count == 0U) return AULA_STATUS_UNSUPPORTED;
+  if (media->value.codec_count > AULA_SDP_MAX_SELECTED_CODECS)
+    return AULA_STATUS_LIMIT_EXCEEDED;
   status = aula_sdp_validate_declared_payloads(media);
   return status == AULA_STATUS_OK ? aula_sdp_validate_answer_codecs(media, video) : status;
 }

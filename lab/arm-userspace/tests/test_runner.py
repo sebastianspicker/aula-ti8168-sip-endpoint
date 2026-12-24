@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import re
 import sys
 import tempfile
 import unittest
@@ -28,13 +29,20 @@ Tag_CPU_arch: v7
 
 
 class RunnerTests(unittest.TestCase):
+    def test_required_tests_match_the_ctest_inventory(self) -> None:
+        cmake = (Path(__file__).parents[3] / "product/sipd/tests/CMakeLists.txt").read_text(encoding="utf-8")
+        listed = re.search(r"set\(AULA_SIPD_TESTS\s+([^)]*)\)", cmake)
+        assert listed is not None
+        expected = listed.group(1).split() + re.findall(r"add_test\(NAME (check_\w+)", cmake)
+        self.assertEqual(sorted(runner.TESTS), sorted(expected))
+
     def test_a_skipped_ctest_cannot_produce_a_passing_receipt(self) -> None:
         cases = "".join(f'<testcase name="{name}" status="run"/>' for name in runner.TESTS)
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "ctest.xml"
-            path.write_text(f'<testsuite tests="8" failures="0" skipped="0">{cases}</testsuite>')
+            path.write_text(f'<testsuite tests="{len(runner.TESTS)}" failures="0" skipped="0">{cases}</testsuite>')
             runner.require_ctest_results(path)
-            path.write_text(f'<testsuite tests="8" failures="0" skipped="1">{cases}</testsuite>')
+            path.write_text(f'<testsuite tests="{len(runner.TESTS)}" failures="0" skipped="1">{cases}</testsuite>')
             with self.assertRaises(ValueError):
                 runner.require_ctest_results(path)
 

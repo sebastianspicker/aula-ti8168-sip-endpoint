@@ -20,6 +20,7 @@ exclusions. This is a governance record, not a dependency approval.
   [GHSA-wf9x-v65x-5qh3](https://github.com/pjsip/pjproject/security/advisories/GHSA-wf9x-v65x-5qh3).
   A release tag alone therefore cannot satisfy the security gate.
 - The selected revision contains the published fixes `d6a0e7f`,
+  `acc03b57cef7a7d31b8e1f5b9117437d7e87c591`,
   `43d3bd77bb6833eab4c493503b8d564a754ddfdd`, `082948b`, `5311aee`,
   `673b978`, and `c82123e`; each was verified with
   `git merge-base --is-ancestor` against the official repository history.
@@ -48,7 +49,8 @@ lookup, retrieval, or link step. Approval requires all of the following:
 5. minimal feature configuration and static/dynamic dependency closure; and
 6. a reviewed entry in `third_party/manifest.json` and this gate record.
 
-The owned low-level adapter has been compiled and linked on the host against
+The owned adapter uses PJSIP's invite session and client authentication, not
+PJSUA. It has been compiled and linked on the host against
 the recorded revision. That does not establish trusted-device certificate
 deployment, provider-issued proxy credentials, public TLS, Zoom acceptance,
 target compatibility, or live SRTP behavior. ARM compatibility and live

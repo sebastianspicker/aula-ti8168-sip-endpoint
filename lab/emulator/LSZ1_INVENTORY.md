@@ -38,7 +38,7 @@ Response fields (names are exact; synthetic values describe this fixture):
 | STATUS.aec | `delay_state:"inactive"`, `available:false`, `active:false`, `processed_frames:0`, `reference_underflows:0`, `resets:0` |
 | STATUS.sip | `profile` from settings, `transport:"tls"` or `"udp"` from policy, `registration:"disabled"`, `status_code:0`, `expires_seconds:0` |
 | STATUS.audio/video | `direction:"sendrecv"` when established, otherwise `"inactive"`; `security:"rtp"`, `frames:0`, `packets:0`, `lost:0`, `jitter_ns:0`; `payload_type:0` for audio or `96` for video; video adds `h264_profile_level_id:"none"` |
-| DIAGNOSTICS | `state:"not_ready"`, `checks` containing the five named objects above, each with a `state` string; configuration/TLS policy are ready, SIP control not ready, media/renderer unavailable |
+| DIAGNOSTICS | `state:"not_ready"`, `checks` containing the five named objects above, each with a `state` string; configuration/TLS policy are ready, SIP control ready only when established, media `not_ready` while establishing_media/established and otherwise unavailable, renderer unavailable |
 | SUBSCRIBE | Integer `revision`, `events` array with the current call-state entry: string `id`, `type:"call_state"`, and string `message` |
 | SETTINGS read/success | Integer `revision`, enum strings `profile`, `media`, `tls`; an accepted update increments revision |
 | METRICS | `revision:1`, `reset:{streams:"session",poll:"process"}`, two `streams` (`kind:"audio"`/`"video"`), each with zero `queue_depth`, `packet_drops`, `access_unit_drops`, `backend_drops`, `backend_restarts`; `poll:{late_count:0,max_lateness_ms:0}` |
@@ -52,7 +52,7 @@ non-ASCII, duplicate keys, unknown members, booleans, nesting, floats or signs
 are accepted by the real bounded command parser. Up to six members, key length
 <=31 and string/token length <=256. SETTINGS media is managed/disabled; tls is
 verified/required/not_required and is informational on requests: public profiles
-force TLS, private_lab preserves prior transport policy.
+force TLS, private_lab restores the configured `not_required` policy.
 
 Only successful mutations and PERSISTENCE_UNCERTAIN are cached, before delivery.
 Cache: 16 entries, FIFO replacement, 120 seconds; identity is request ID plus

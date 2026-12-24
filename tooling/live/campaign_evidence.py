@@ -10,12 +10,14 @@ import json
 import os
 import re
 import stat
+import tempfile
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
 import receipts
-from campaign_types import ROOT, SECRET_PATTERN, CampaignError
+from campaign_types import MUTATING_ACTIONS, ROOT, SECRET_PATTERN, CampaignError
 from session import LiveSession
 
 
@@ -76,12 +78,16 @@ def _session_lock(session: LiveSession):
         os.close(descriptor)
 
 
-def _new_path(directory: Path, stem: str, suffix: str) -> tuple[Path, int]:
+def _candidate_paths(directory: Path, stem: str, suffix: str) -> Iterator[Path]:
     previous = [int(path.name.split('-', 1)[0]) for path in directory.glob(f'*{suffix}')
                 if path.name.split('-', 1)[0].isdigit()]
     timestamp = max(time.time_ns(), max(previous, default=0) + 1)
     for sequence in range(1000):
-        candidate = directory / f"{timestamp}-{sequence:03d}-{stem}{suffix}"
+        yield directory / f"{timestamp}-{sequence:03d}-{stem}{suffix}"
+
+
+def _new_path(directory: Path, stem: str, suffix: str) -> tuple[Path, int]:
+    for candidate in _candidate_paths(directory, stem, suffix):
         try:
             descriptor = os.open(
                 candidate,
@@ -95,22 +101,35 @@ def _new_path(directory: Path, stem: str, suffix: str) -> tuple[Path, int]:
 
 
 def _write_json_new(directory: Path, stem: str, value: dict[str, Any]) -> Path:
-    path, descriptor = _new_path(directory, stem, ".json")
+    # Write under another name and link it into place, so a record is either complete or absent.
+    descriptor, temporary_name = tempfile.mkstemp(dir=directory, prefix=f".{stem}.", suffix=".pending")
+    temporary = Path(temporary_name)
     try:
-        info = os.fstat(descriptor)
-        if (
-            not stat.S_ISREG(info.st_mode)
-            or stat.S_IMODE(info.st_mode) != 0o600
-            or info.st_size != 0
-            or info.st_uid != os.getuid()
-            or info.st_nlink != 1
-        ):
-            raise CampaignError("result publication path is not create-new")
-        rendered = (json.dumps(value, sort_keys=True, indent=2) + "\n").encode("utf-8")
-        receipts.write_all(descriptor, rendered, error=CampaignError, context="create-new result")
-        os.fsync(descriptor)
+        try:
+            info = os.fstat(descriptor)
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or stat.S_IMODE(info.st_mode) != 0o600
+                or info.st_size != 0
+                or info.st_uid != os.getuid()
+                or info.st_nlink != 1
+            ):
+                raise CampaignError("result publication path is not create-new")
+            rendered = (json.dumps(value, sort_keys=True, indent=2) + "\n").encode("utf-8")
+            receipts.write_all(descriptor, rendered, error=CampaignError, context="create-new result")
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
+        for path in _candidate_paths(directory, stem, ".json"):
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                continue
+            break
+        else:
+            raise CampaignError("cannot allocate a create-new result path")
     finally:
-        os.close(descriptor)
+        temporary.unlink()
     receipts.fsync_directory(directory)
     return path
 
@@ -200,13 +219,18 @@ def _read_journal_record(record: Path) -> tuple[str, str]:
     return value["action"], value["state"]
 
 
-def _reconcile_journal(session: LiveSession) -> None:
+def _reconcile_journal(session: LiveSession) -> bool:
+    """Return whether the last phase that changes the device was left unresolved."""
     root = _journal_root(session)
     latest: dict[str, str] = {}
+    last_change = None
     for record in sorted(root.glob("*.json")):
         action, state = _read_journal_record(record)
         latest[action] = state
+        if action in MUTATING_ACTIONS:
+            last_change = state
     for action, state in latest.items():
         if state == "started":
             _record_journal(session, action, "interrupted")
             raise CampaignError("a previous campaign phase was interrupted; reconcile target state manually before continuing")
+    return last_change in {"failed", "interrupted"}

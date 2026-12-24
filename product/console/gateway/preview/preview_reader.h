@@ -66,6 +66,18 @@ aula_status aula_preview_reader_drain(aula_preview_reader *reader,
                                         aula_mutable_bytes *out_request,
                                         aula_preview_access_unit *out_unit);
 
+/* While streaming, renders a GET_PARAMETER keepalive into out_request when one
+ * is due, at a third of the session timeout and at most every ten seconds.
+ * out_request stays empty otherwise. The caller supplies a monotonic clock and
+ * sends the request. A 454 reply fails the reader. */
+aula_status aula_preview_reader_keepalive(aula_preview_reader *reader,
+                                            uint64_t now_milliseconds,
+                                            aula_mutable_bytes *out_request);
+
+/* Counts the RTP packets received, to tell a camera whose video has stopped
+ * from one that only answers keepalives or sends RTCP. */
+uint64_t aula_preview_reader_media_messages(const aula_preview_reader *reader);
+
 /* Marks a transport EOF. A reconnect requires a new reader, which guarantees
  * independent parser, RTP, parameter-set, and timeline state. */
 aula_status aula_preview_reader_eof(aula_preview_reader *reader);

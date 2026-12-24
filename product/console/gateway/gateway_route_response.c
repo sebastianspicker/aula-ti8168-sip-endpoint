@@ -66,7 +66,9 @@ static int local_user_response(aula_gateway *gateway, aula_gateway_session *sess
                                const aula_gateway_request *request, const route_plan *plan,
                                aula_gateway_response *response) {
   char revoked_username[33];
-  int result = gateway_handle_user_mutation(gateway, session, request, response, revoked_username);
+  route_plan current = *plan;
+  int result = gateway_handle_user_mutation(gateway, session, request, &current, response,
+                                            revoked_username);
   if (result == 2) {
     gateway_save_mutation(gateway, session, request, plan, response);
     if (revoked_username[0] != '\0') aula_gateway_revoke_account_sessions(gateway, revoked_username);
@@ -94,9 +96,10 @@ int gateway_local_response(aula_gateway *gateway, aula_gateway_session *session,
 }
 
 int gateway_backend_control_reply(aula_gateway_control_fn control, void *context,
-                                  const route_plan *plan, char backend[1024]) {
+                                  const route_plan *plan,
+                                  char backend[GATEWAY_LSZ1_MAX_PAYLOAD + 1U]) {
   return control == NULL ? 0 : control(context, plan->opcode, plan->control_request_id,
-                                       plan->payload, backend, 1024U);
+                                       plan->payload, backend, GATEWAY_LSZ1_MAX_PAYLOAD + 1U);
 }
 
 /* True when the backend answered exactly {"ok":false,"error":{"code":<expected>}}. */
@@ -136,15 +139,15 @@ static void backend_recent_call(aula_gateway *gateway, const aula_gateway_reques
         "recent call saved but restart durability was not confirmed" : "recent call state was not saved");
 }
 
-static int backend_status_shape(const aula_gateway *gateway, const route_plan *plan,
-                                const aula_gateway_request *request, char normalized[1024]) {
+static int backend_status_shape(const route_plan *plan, const aula_gateway_request *request,
+                                char normalized[GATEWAY_LSZ1_MAX_PAYLOAD + 1U]) {
   const char *path = (plan->flags & R_EXPORT) != 0U ? "/zoom/api/v1/diagnostics" : request->path;
   return plan->opcode != AULA_CONTROL_OPCODE_STATUS ||
-      gateway_shape_status_route(gateway, path, normalized, normalized, 1024U);
+      gateway_shape_status_route(path, normalized, normalized, GATEWAY_LSZ1_MAX_PAYLOAD + 1U);
 }
 
 static int bind_diagnostics_export(aula_gateway_session *session, const aula_gateway_request *request,
-                                   char normalized[1024]) {
+                                   char normalized[GATEWAY_LSZ1_MAX_PAYLOAD + 1U]) {
   json_error_t error;
   json_t *data;
   if (strcmp(request->path, "/zoom/api/v1/diagnostics") != 0) return 1;
@@ -161,7 +164,7 @@ static int bind_diagnostics_export(aula_gateway_session *session, const aula_gat
   session->diagnostics_export_expires_at = request->now + AULA_GATEWAY_SESSION_IDLE_SECONDS;
   data = json_loads(normalized, JSON_REJECT_DUPLICATES, &error);
   if (data == NULL || json_object_set_new(data, "export_id", json_string(session->diagnostics_export_id)) != 0 ||
-      !gateway_serialize_json(data, normalized, 1024U)) {
+      !gateway_serialize_json(data, normalized, GATEWAY_LSZ1_MAX_PAYLOAD + 1U)) {
     if (data != NULL) json_decref(data);
     return 0;
   }
@@ -217,6 +220,10 @@ static void finish_backend_error(aula_gateway *gateway, const aula_gateway_sessi
     gateway_save_mutation(gateway, identity, request, plan, response);
   } else if (plan->opcode == AULA_CONTROL_OPCODE_SETTINGS && backend_error_code_is(backend, "REVISION_CONFLICT")) {
     gateway_write_error(response, 409U, "REVISION_CONFLICT", "settings revision is stale");
+  } else if (backend_error_code_is(backend, "COMMAND_FAILED")) {
+    gateway_write_error(response, 409U, "COMMAND_REJECTED", "the command is not possible now");
+  } else if (backend_error_code_is(backend, "PERMISSION_DENIED")) {
+    gateway_write_error(response, 403U, "COMMAND_FORBIDDEN", "the control daemon refused the command");
   } else {
     gateway_write_error(response, 502U, "BACKEND_PROTOCOL", "control daemon rejected the request");
   }
@@ -226,7 +233,7 @@ int gateway_finish_backend_response(aula_gateway *gateway, const aula_gateway_se
                                     aula_gateway_session *live_session, const aula_gateway_request *request,
                                     const route_plan *plan, int control_result, const char *backend,
                                     aula_gateway_response *response) {
-  char normalized[1024] = {0};
+  char normalized[GATEWAY_LSZ1_MAX_PAYLOAD + 1U] = {0};
   if (control_result == 0) {
     gateway_write_error(response, 503U, "BACKEND_UNAVAILABLE", "control daemon unavailable");
   } else if (control_result == 2) {
@@ -240,7 +247,7 @@ int gateway_finish_backend_response(aula_gateway *gateway, const aula_gateway_se
     /* handled */
   } else {
     backend_recent_call(gateway, request);
-    if (!backend_status_shape(gateway, plan, request, normalized)) {
+    if (!backend_status_shape(plan, request, normalized)) {
       gateway_write_error(response, 502U, "BACKEND_PROTOCOL", "control daemon status could not be shaped");
     } else if (!bind_diagnostics_export(live_session, request, normalized)) {
       gateway_write_error(response, 500U, "INTERNAL", "diagnostics export could not be encoded");

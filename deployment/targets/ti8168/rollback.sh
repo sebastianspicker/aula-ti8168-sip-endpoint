@@ -32,18 +32,26 @@ require_release() {
 }
 acquire_lock() {
     if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    [ -d "$LOCK" ] && [ ! -L "$LOCK" ] || die 'live operation lock is unsafe'
     # A crash between mkdir and the pid write leaves an empty lock; reclaim it once it is stale.
-    if [ -d "$LOCK" ] && [ ! -L "$LOCK" ] && [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] &&
-       [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
-        rmdir "$LOCK" 2>/dev/null || true
-        if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    if [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] && [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
+        rm -f "$LOCK"/stale.*
+        (set -C; printf '%s\n' "$$" > "$LOCK/pid") 2>/dev/null || die 'another live operation is active'
+        return
     fi
     [ -f "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] || die 'another live operation is active'
-    pid=$(cat "$LOCK/pid"); case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
+    pid=$(cat "$LOCK/pid") || die 'another live operation is active'
+    case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
     kill -0 "$pid" 2>/dev/null && die 'another live operation is active'
-    rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || die 'stale live operation lock cannot be recovered'
-    mkdir "$LOCK" || die 'cannot acquire live operation lock'
+    # The owner is dead. Only one of several contenders can rename its record;
+    # one that got the record of a new owner instead puts it back.
+    mv "$LOCK/pid" "$LOCK/stale.$$" 2>/dev/null || die 'another live operation is active'
+    if [ "$(cat "$LOCK/stale.$$")" != "$pid" ]; then
+        mv "$LOCK/stale.$$" "$LOCK/pid"
+        die 'another live operation is active'
+    fi
     printf '%s\n' "$$" > "$LOCK/pid"
+    rm -f "$LOCK/stale.$$"
 }
 release_lock() { rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true; }
 write_rollback_tx() {

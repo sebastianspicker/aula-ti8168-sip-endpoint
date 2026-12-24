@@ -21,8 +21,10 @@ static aula_status native_observe_h264_nal(
       return AULA_STATUS_INVALID_DATA;
     if (context->expected_h264_present != 0 &&
         !aula_h264_profile_level_id_compatible(
-            context->expected_h264.profile_level_id, profile_level_id))
+            context->expected_h264.profile_level_id, profile_level_id)) {
+      context->stream_changed = 1;
       return AULA_STATUS_INVALID_DATA;
+    }
     if (context->discovery_only != 0)
       /* nosemgrep */ /* Flawfinder: ignore - length bounded */
       (void)memcpy(discovered_profile, profile_level_id, 7U);
@@ -70,7 +72,8 @@ static int native_h264_orphan_fragment(const aula_rtp_packet *packet) {
       (packet->payload.data[1] & 0x80U) != 0U ||
       (packet->payload.data[1] & 0x1fU) == 0U) return 0;
   end = (packet->payload.data[1] & 0x40U) != 0U;
-  return end == (packet->header.marker != 0U);
+  /* A slice may end before its picture does, so an end needs no marker. */
+  return end || packet->header.marker == 0U;
 }
 
 static aula_status native_finish_video(native_context *context,
@@ -82,6 +85,8 @@ static aula_status native_finish_video(native_context *context,
   uint32_t parameter_generation = context->parameter_sets.generation;
   char discovered_profile[7] = {0};
   int idr = 0;
+  int sps_present = 0;
+  int pps_present = 0;
   if (context->assembly_length == 0U || aula_h264_annexb_iterator_init(
           &iterator, (aula_bytes){context->assembly, context->assembly_length},
           context->maximum_access_unit_bytes) != AULA_STATUS_OK) {
@@ -91,6 +96,8 @@ static aula_status native_finish_video(native_context *context,
     status = aula_h264_annexb_iterator_next(&iterator, &nal);
     if (status == AULA_STATUS_END) break;
     if (status != AULA_STATUS_OK) return AULA_STATUS_INVALID_DATA;
+    if (nal.type == 7U) sps_present = 1;
+    if (nal.type == 8U) pps_present = 1;
     status = native_observe_h264_nal(context, &nal, discovered_profile, &idr);
     if (context->parameter_sets.generation != parameter_generation) {
       context->video_synchronized = 0;
@@ -107,24 +114,30 @@ static aula_status native_finish_video(native_context *context,
     return AULA_STATUS_AGAIN;
   }
   if (idr != 0) context->video_synchronized = 1;
-  required = 8U + context->parameter_sets.sps_length +
-      context->parameter_sets.pps_length + context->assembly_length;
-  if (required > context->maximum_access_unit_bytes) return AULA_STATUS_LIMIT_EXCEEDED;
-  /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(context->video, "\x00\x00\x00\x01", 4U);
-  /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(context->video + 4U, context->parameter_sets.sps,
-               context->parameter_sets.sps_length);
-  /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(context->video + 4U + context->parameter_sets.sps_length,
-               "\x00\x00\x00\x01", 4U);
-  /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(context->video + 8U + context->parameter_sets.sps_length,
-               context->parameter_sets.pps, context->parameter_sets.pps_length);
-  /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(context->video + 8U + context->parameter_sets.sps_length +
-                   context->parameter_sets.pps_length,
-               context->assembly, context->assembly_length);
+  if (idr != 0 && (sps_present == 0 || pps_present == 0)) {
+    required = 8U + context->parameter_sets.sps_length +
+        context->parameter_sets.pps_length + context->assembly_length;
+    if (required > context->maximum_access_unit_bytes) return AULA_STATUS_LIMIT_EXCEEDED;
+    /* nosemgrep */ /* Flawfinder: ignore - length bounded */
+    (void)memcpy(context->video, "\x00\x00\x00\x01", 4U);
+    /* nosemgrep */ /* Flawfinder: ignore - length bounded */
+    (void)memcpy(context->video + 4U, context->parameter_sets.sps,
+                 context->parameter_sets.sps_length);
+    /* nosemgrep */ /* Flawfinder: ignore - length bounded */
+    (void)memcpy(context->video + 4U + context->parameter_sets.sps_length,
+                 "\x00\x00\x00\x01", 4U);
+    /* nosemgrep */ /* Flawfinder: ignore - length bounded */
+    (void)memcpy(context->video + 8U + context->parameter_sets.sps_length,
+                 context->parameter_sets.pps, context->parameter_sets.pps_length);
+    /* nosemgrep */ /* Flawfinder: ignore - length bounded */
+    (void)memcpy(context->video + 8U + context->parameter_sets.sps_length +
+                     context->parameter_sets.pps_length,
+                 context->assembly, context->assembly_length);
+  } else {
+    required = context->assembly_length;
+    /* nosemgrep */ /* Flawfinder: ignore - length bounded */
+    (void)memcpy(context->video, context->assembly, context->assembly_length);
+  }
   context->video_length = required;
   context->video_pts_ns = (uint64_t)timestamp * UINT64_C(1000000000) /
       UINT64_C(90000);
@@ -141,17 +154,30 @@ static aula_status native_handle_video(native_context *context,
   int complete = 0;
   int retried = 0;
   aula_status status = aula_rtp_parse(bytes, &packet);
-  if (status != AULA_STATUS_OK ||
-      packet.header.payload_type != context->h264_payload_type) {
-    return AULA_STATUS_INVALID_DATA;
+  if (status != AULA_STATUS_OK) return status;
+  if (context->video_dropping != 0) {
+    context->video_dropping = packet.header.marker == 0U;
+    return AULA_STATUS_AGAIN;
   }
+  /* A keyframe that misses a slice must not pass for a whole one. */
+  if (context->video_gap != 0 &&
+      aula_h264_payload_begins_picture(packet.payload) == 0) {
+    context->video_gap = 0;
+    context->video_dropping = packet.header.marker == 0U;
+    context->health.frames_dropped++;
+    return AULA_STATUS_AGAIN;
+  }
+  context->video_gap = 0;
+  /* The buffer has seen to the order. Counting anew hides the numbers that
+   * packets of other payload types have used up. */
+  packet.header.sequence_number = context->video_position++;
 retry:
   output.data = context->assembly + context->assembly_length;
   output.capacity = context->maximum_access_unit_bytes - context->assembly_length;
   output.length = 0U;
   status = aula_h264_depacketizer_push(context->depacketizer, &packet, &output,
                                          &complete);
-  if (status == AULA_STATUS_STATE_ERROR && retried == 0 &&
+  if (status == AULA_STATUS_INVALID_DATA && retried == 0 &&
       native_h264_fu_start(&packet) != 0) {
     status = native_reset_video_assembly(context);
     if (status != AULA_STATUS_OK) return status;
@@ -178,9 +204,8 @@ static aula_status native_handle_audio(native_context *context,
   aula_mutable_bytes output = {context->pcm, context->maximum_pcm_frame_bytes, 0U};
   aula_bytes access_unit;
   aula_status status = aula_rtp_parse(bytes, &packet);
-  if (status != AULA_STATUS_OK ||
-      packet.header.payload_type != context->aac_payload_type ||
-      packet.payload.length < 4U) return AULA_STATUS_INVALID_DATA;
+  if (status != AULA_STATUS_OK) return status;
+  if (packet.payload.length < 4U) return AULA_STATUS_INVALID_DATA;
   status = aula_rtsp_aac_au_from_payload(packet.payload, &access_unit);
   if (status != AULA_STATUS_OK) return status;
   if (context->discovery_only != 0) return AULA_STATUS_AGAIN;
@@ -195,6 +220,58 @@ static aula_status native_handle_audio(native_context *context,
 
 void aula_rtsp_native_clear_reorder(native_reorder_state *state) {
   if (state != NULL) (void)memset(state, 0, sizeof(*state));
+}
+
+static aula_status native_reorder_drop_gap(native_context *context,
+                                            native_rtp_handler handler) {
+  if (handler != native_handle_video) return AULA_STATUS_OK;
+  context->video_gap = 1;
+  context->video_dropping = 0;
+  return native_reset_video_assembly(context);
+}
+
+/* A single packet that cannot be decoded is dropped, whatever sent it. Only a
+ * whole row of them is an error of the stream. */
+static aula_status native_drop_bad_packet(native_context *context,
+                                          native_reorder_state *state,
+                                          aula_status status) {
+  context->health.frames_dropped++;
+  return ++state->bad_packets > AULA_RTSP_NATIVE_MAX_BAD_PACKETS ? status :
+      AULA_STATUS_AGAIN;
+}
+
+static int native_payload_is_foreign(const native_context *context,
+                                     native_rtp_handler handler,
+                                     aula_bytes bytes) {
+  return (bytes.data[1] & 0x7fU) != (handler == native_handle_video ?
+      context->h264_payload_type : context->aac_payload_type);
+}
+
+/* `bytes` has already passed aula_rtp_parse(). */
+static aula_status native_handle_packet(native_context *context,
+                                        native_reorder_state *state,
+                                        native_rtp_handler handler,
+                                        aula_bytes bytes) {
+  aula_status status;
+  /* It takes a sequence number, but it is no part of a picture. */
+  if (native_payload_is_foreign(context, handler, bytes) != 0)
+    return native_drop_bad_packet(context, state, AULA_STATUS_INVALID_DATA);
+  status = handler(context, bytes);
+  if (status == AULA_STATUS_OK) state->bad_since_frame = 0U;
+  if (status == AULA_STATUS_OK || status == AULA_STATUS_AGAIN) {
+    state->bad_packets = 0U;
+    return status;
+  }
+  if (context->stream_changed != 0 ||
+      (status != AULA_STATUS_INVALID_DATA && status != AULA_STATUS_UNSUPPORTED &&
+       status != AULA_STATUS_LIMIT_EXCEEDED)) return status;
+  /* One packet can spoil a picture while all others look good. */
+  if (++state->bad_since_frame > AULA_RTSP_NATIVE_MAX_BAD_PACKETS) return status;
+  status = native_drop_bad_packet(context, state, status);
+  if (status == AULA_STATUS_AGAIN &&
+      native_reorder_drop_gap(context, handler) != AULA_STATUS_OK)
+    return AULA_STATUS_INTERNAL_ERROR;
+  return status;
 }
 
 static int native_sequence_after(uint16_t sequence, uint16_t expected) {
@@ -261,7 +338,8 @@ static aula_status native_reorder_drain(native_context *context,
   for (;;) {
     native_reorder_packet *packet = native_reorder_find(state, state->expected_sequence);
     if (packet == NULL) return status;
-    status = handler(context, (aula_bytes){packet->data, packet->length});
+    status = native_handle_packet(context, state, handler,
+                                  (aula_bytes){packet->data, packet->length});
     packet->occupied = 0;
     state->expected_sequence = (uint16_t)(state->expected_sequence + 1U);
     if (status != AULA_STATUS_OK && status != AULA_STATUS_AGAIN) return status;
@@ -269,26 +347,12 @@ static aula_status native_reorder_drain(native_context *context,
   }
 }
 
-static aula_status native_reorder_drop_gap(native_context *context,
-                                            native_rtp_handler handler) {
-  if (handler != native_handle_video) return AULA_STATUS_OK;
-  return native_reset_video_assembly(context);
-}
-
-static int native_reorder_input_valid(const native_context *context,
-                                      const native_reorder_state *state,
-                                      native_rtp_handler handler, aula_bytes bytes) {
-  if (context == NULL || state == NULL || handler == NULL) return 0;
-  if (bytes.data == NULL || bytes.length == 0U) return 0;
-  return bytes.length <= AULA_SIPD_MAX_RTP_PACKET_BYTES;
-}
-
 static aula_status native_reorder_expected(native_context *context,
                                             native_reorder_state *state,
                                             native_rtp_handler handler,
                                             aula_bytes bytes,
                                             uint64_t now_ns) {
-  aula_status status = handler(context, bytes);
+  aula_status status = native_handle_packet(context, state, handler, bytes);
   aula_status drained;
   state->expected_sequence = (uint16_t)(state->expected_sequence + 1U);
   state->gap_started_ns = 0U;
@@ -302,60 +366,20 @@ static aula_status native_reorder_expected(native_context *context,
   return drained == AULA_STATUS_AGAIN ? status : drained;
 }
 
-static aula_status native_reorder_queue(native_context *context,
-                                         native_reorder_state *state,
-                                         native_rtp_handler handler,
-                                         const aula_rtp_packet *parsed,
-                                         aula_bytes bytes, uint64_t now_ns) {
-  native_reorder_packet *slot;
-  uint16_t distance;
-  uint64_t maximum_gap_ns;
+/* Gives up on the missing packets and continues with the next stored one.
+ * The pictures they belonged to are lost. */
+static aula_status native_reorder_skip_gap(native_context *context,
+                                            native_reorder_state *state,
+                                            native_rtp_handler handler) {
+  native_reorder_packet *next = native_reorder_next(state);
   aula_status status;
-  if (native_reorder_find(state, parsed->header.sequence_number) != NULL) {
-    context->health.frames_dropped++;
-    return AULA_STATUS_AGAIN;
-  }
-  distance = (uint16_t)(parsed->header.sequence_number -
-                        state->expected_sequence);
-  slot = native_reorder_slot(state);
-  if (slot == NULL) { context->health.frames_dropped++; return AULA_STATUS_AGAIN; }
-  /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(slot->data, bytes.data, bytes.length);
-  slot->length = bytes.length;
-  slot->sequence = parsed->header.sequence_number;
-  slot->occupied = 1;
-  if (state->gap_started_ns == 0U) state->gap_started_ns = now_ns;
-  maximum_gap_ns = (uint64_t)context->jitter_max_ms * UINT64_C(1000000);
-  if (distance > AULA_RTSP_NATIVE_MAX_REORDER_PACKETS) {
-    if (maximum_gap_ns != 0U) return AULA_STATUS_AGAIN;
-    status = native_reorder_drop_gap(context, handler);
-    if (status != AULA_STATUS_OK) return status;
-    state->expected_sequence = parsed->header.sequence_number;
-    state->gap_started_ns = 0U;
-    status = native_reorder_drain(context, state, handler);
-    native_reorder_update_gap(state, now_ns);
-    return status;
-  }
-  if (now_ns < state->gap_started_ns) {
-    state->gap_started_ns = now_ns;
-    return AULA_STATUS_AGAIN;
-  }
-  if (maximum_gap_ns != 0U &&
-      now_ns - state->gap_started_ns < maximum_gap_ns) {
-    return AULA_STATUS_AGAIN;
-  }
+  if (next == NULL || next->sequence == state->expected_sequence)
+    return AULA_STATUS_OK;
   context->health.frames_dropped++;
-  {
-    status = native_reorder_drop_gap(context, handler);
-    if (status != AULA_STATUS_OK) return status;
-  }
-  state->expected_sequence = (uint16_t)(state->expected_sequence + 1U);
-  state->gap_started_ns = now_ns;
-  {
-    status = native_reorder_drain(context, state, handler);
-    native_reorder_update_gap(state, now_ns);
-    return status;
-  }
+  status = native_reorder_drop_gap(context, handler);
+  if (status != AULA_STATUS_OK) return status;
+  state->expected_sequence = next->sequence;
+  return AULA_STATUS_OK;
 }
 
 static aula_status native_reorder_expire(native_context *context,
@@ -363,7 +387,6 @@ static aula_status native_reorder_expire(native_context *context,
                                           native_rtp_handler handler,
                                           uint64_t now_ns) {
   uint64_t maximum_gap_ns;
-  native_reorder_packet *next;
   aula_status status;
   status = native_reorder_drain(context, state, handler);
   native_reorder_update_gap(state, now_ns);
@@ -380,21 +403,61 @@ static aula_status native_reorder_expire(native_context *context,
       now_ns - state->gap_started_ns < maximum_gap_ns) {
     return AULA_STATUS_AGAIN;
   }
-  context->health.frames_dropped++;
-  status = native_reorder_drop_gap(context, handler);
+  status = native_reorder_skip_gap(context, state, handler);
   if (status != AULA_STATUS_OK) return status;
-  next = native_reorder_next(state);
-  if (next != NULL &&
-      (uint16_t)(next->sequence - state->expected_sequence) >
-          AULA_RTSP_NATIVE_MAX_REORDER_PACKETS) {
-    state->expected_sequence = next->sequence;
-  } else {
-    state->expected_sequence = (uint16_t)(state->expected_sequence + 1U);
-  }
   state->gap_started_ns = now_ns;
   status = native_reorder_drain(context, state, handler);
   native_reorder_update_gap(state, now_ns);
   return status;
+}
+
+static aula_status native_reorder_queue(native_context *context,
+                                         native_reorder_state *state,
+                                         native_rtp_handler handler,
+                                         const aula_rtp_packet *parsed,
+                                         aula_bytes bytes, uint64_t now_ns) {
+  native_reorder_packet *slot;
+  aula_status drained = AULA_STATUS_AGAIN;
+  aula_status status;
+  if (native_reorder_find(state, parsed->header.sequence_number) != NULL) {
+    context->health.frames_dropped++;
+    return AULA_STATUS_AGAIN;
+  }
+  slot = native_reorder_slot(state);
+  if (slot == NULL) {
+    /* A full buffer ends the wait like an expired deadline. */
+    native_reorder_packet *next = native_reorder_next(state);
+    if ((uint16_t)(parsed->header.sequence_number - state->expected_sequence) <
+        (uint16_t)(next->sequence - state->expected_sequence)) {
+      /* The new packet is itself the next one after the gap. */
+      context->health.frames_dropped++;
+      status = native_reorder_drop_gap(context, handler);
+      if (status != AULA_STATUS_OK) return status;
+      state->expected_sequence = parsed->header.sequence_number;
+      return native_reorder_expected(context, state, handler, bytes, now_ns);
+    }
+    status = native_reorder_skip_gap(context, state, handler);
+    if (status != AULA_STATUS_OK) return status;
+    drained = native_reorder_drain(context, state, handler);
+    if (drained != AULA_STATUS_OK && drained != AULA_STATUS_AGAIN)
+      return drained;
+    state->gap_started_ns = 0U;
+    slot = native_reorder_slot(state);
+    if (slot == NULL) {
+      context->health.frames_dropped++;
+      return drained;
+    }
+  }
+  /* nosemgrep */ /* Flawfinder: ignore - length bounded */
+  (void)memcpy(slot->data, bytes.data, bytes.length);
+  slot->length = bytes.length;
+  slot->sequence = parsed->header.sequence_number;
+  slot->occupied = 1;
+  if (drained == AULA_STATUS_OK) {
+    native_reorder_update_gap(state, now_ns);
+    return drained;
+  }
+  return native_reorder_expire(context, state, handler, now_ns);
 }
 
 aula_status aula_rtsp_native_expire_reorder(native_context *context) {
@@ -421,6 +484,18 @@ aula_status aula_rtsp_native_expire_reorder(native_context *context) {
       AULA_STATUS_OK : AULA_STATUS_AGAIN;
 }
 
+/* RFC 3550 A.1: two packets in a row from far behind are a sender that has
+ * started over with the same SSRC, not late duplicates. */
+static int native_reorder_restarted(native_reorder_state *state,
+                                    uint16_t sequence) {
+  int restarted = state->restart_suspected != 0 &&
+      sequence == state->restart_sequence;
+  state->restart_suspected = (uint16_t)(state->expected_sequence - sequence) >
+      AULA_RTSP_NATIVE_MAX_LATE_PACKETS;
+  state->restart_sequence = (uint16_t)(sequence + 1U);
+  return restarted;
+}
+
 static aula_status native_reorder_push(native_context *context,
                                         native_reorder_state *state,
                                         native_rtp_handler handler,
@@ -428,14 +503,25 @@ static aula_status native_reorder_push(native_context *context,
   aula_rtp_packet parsed;
   aula_status status;
   uint64_t now_ns = 0U;
-  if (native_reorder_input_valid(context, state, handler, bytes) == 0) {
-    return AULA_STATUS_INVALID_ARGUMENT;
-  }
+  if (context == NULL || bytes.data == NULL) return AULA_STATUS_INVALID_ARGUMENT;
   status = aula_rtp_parse(bytes, &parsed);
-  if (status != AULA_STATUS_OK) return status;
+  if (status != AULA_STATUS_OK)
+    return native_drop_bad_packet(context, state, status);
   (void)aula_platform_monotonic_now(&now_ns);
+  if (state->expected_valid != 0 &&
+      (parsed.header.ssrc != state->ssrc ||
+       (native_sequence_after(parsed.header.sequence_number,
+                              state->expected_sequence) == 0 &&
+        parsed.header.sequence_number != state->expected_sequence &&
+        native_reorder_restarted(state, parsed.header.sequence_number)))) {
+    /* The sender restarted: its sequence numbers start over. */
+    aula_rtsp_native_clear_reorder(state);
+  }
   if (state->expected_valid == 0) {
+    status = native_reorder_drop_gap(context, handler);
+    if (status != AULA_STATUS_OK) return status;
     state->expected_valid = 1;
+    state->ssrc = parsed.header.ssrc;
     state->expected_sequence = parsed.header.sequence_number;
   }
   if (parsed.header.sequence_number == state->expected_sequence) return

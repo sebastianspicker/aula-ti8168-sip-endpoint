@@ -33,8 +33,9 @@ typedef struct aula_endpoint aula_endpoint;
 aula_status aula_endpoint_create(const aula_config *config,
                                    const aula_endpoint_options *options,
                                    aula_endpoint **out_endpoint);
-/* Reserves retained RTP/RTCP ports before constructing the initial SDP offer. */
-aula_status aula_endpoint_start(aula_endpoint *endpoint);
+/* Checks what the endpoint would refuse at start, including the saved runtime
+ * settings, without opening a socket. */
+aula_status aula_endpoint_check_config(const aula_config *config);
 /* Starts a call from typed Zoom fields. No caller-supplied SIP URI crosses
  * this boundary. Proxy and private-lab domains are taken from the approved
  * endpoint URI in the immutable configuration snapshot. */

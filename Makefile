@@ -13,9 +13,9 @@ export PYTHONPYCACHEPREFIX := $(WORK)/cache/python
 # under .work/build/console, so targets must not run concurrently under -j.
 .NOTPARALLEL:
 
-.PHONY: build verify test deployment-test sipd-build sipd-test sipd-host-config sipd-pjsip emulator-status emulator-test \
+.PHONY: build verify test deployment-test tooling-test sip-peer-test sipd-build sipd-test sipd-host-config sipd-pjsip sipd-pjsip-test sipd-media-test emulator-status emulator-test \
 	emulator-ui emulator-ui-status emulator-ui-stop emulator-source-check \
-	console-device console-gateway console-test console-fastcgi-host \
+	console-device console-gateway console-test console-fastcgi-host console-nginx-check \
 	console-fastcgi ui-install ui-build ui-test package-ti8168 package-qemu \
 	qemu-build qemu-verify qemu-run qemu-acceptance qemu-input-test arm-userspace-test live-build \
 	live-package live-preflight live-install live-gates live-smoke \
@@ -26,7 +26,7 @@ build: sipd-build console-device console-gateway ui-build
 verify: build test sipd-host-config emulator-status
 	@echo "Maintained host build, unit tests, and synthetic emulator entry point verified."
 
-test: sipd-test console-test emulator-test ui-test arm-userspace-test qemu-input-test emulator-source-check deployment-test
+test: sipd-test console-test emulator-test ui-test arm-userspace-test qemu-input-test emulator-source-check deployment-test tooling-test sip-peer-test
 
 arm-userspace-test:
 	python3 -B -m unittest discover -s lab/arm-userspace/tests
@@ -36,6 +36,12 @@ qemu-input-test:
 
 deployment-test:
 	python3 -B -m unittest discover -s deployment/tests
+
+tooling-test:
+	python3 -B -m unittest discover -s tooling/tests
+
+sip-peer-test:
+	python3 -B -m unittest discover -s lab/sip-peer/tests
 
 emulator-source-check:
 	python3 -B -m unittest discover -s lab/qemu/tests
@@ -55,8 +61,19 @@ sipd-pjsip:
 	cmake --build $(WORK)/build/sipd-pjsip
 	@echo "PJSIP-linked daemon: $(WORK)/build/sipd-pjsip/aula-sipd"
 
+sipd-pjsip-test: sipd-pjsip
+	cd $(WORK)/build/sipd-pjsip && ctest -j4 --output-on-failure --no-tests=error
+
+# Encrypted media, the camera's AAC and echo cancellation with their pinned libraries.
+sipd-media-test:
+	sh dependencies/scripts/build-media-host.sh
+	cmake -C $(WORK)/build/media/aula-sipd-media.cmake -S product/sipd \
+		-B $(WORK)/build/sipd-media -DCMAKE_BUILD_TYPE=Release
+	cmake --build $(WORK)/build/sipd-media --parallel 4
+	cd $(WORK)/build/sipd-media && ctest -j4 --output-on-failure --no-tests=error
+
 sipd-test: sipd-build
-	cd $(SIPD_BUILD) && ctest --output-on-failure
+	cd $(SIPD_BUILD) && ctest --output-on-failure --no-tests=error
 
 # The device example names /run and /var/lib/aula-sipd, which a developer
 # host lacks; the committed host example moves those two paths to
@@ -115,7 +132,13 @@ console-test:
 console-fastcgi-host:
 	sh dependencies/scripts/build-fastcgi-host.sh
 	$(MAKE) -C product/console fastcgi FCGI_PREFIX="$(WORK)/build/fastcgi/prefix"
+	$(MAKE) -C product/console fastcgi-test FCGI_PREFIX="$(WORK)/build/fastcgi/prefix"
 	@echo "FastCGI gateway: $(WORK)/build/console/aula-gateway-fcgi"
+
+# Builds nginx like the shipped one and lets it load both profiles.
+console-nginx-check:
+	sh dependencies/scripts/build-nginx-host.sh
+	sh product/console/nginx/check-config.sh "$(WORK)/build/nginx-host/prefix/sbin/nginx"
 
 console-fastcgi:
 	@test -n "$(FCGI_PREFIX)" || { echo "set FCGI_PREFIX to a vetted FastCGI 2.4.7 installation" >&2; exit 2; }
@@ -143,7 +166,7 @@ package-ti8168:
 		--mime-types "$(MIME_TYPES)" --fastcgi-params "$(FASTCGI_PARAMS)" \
 		--sip-config product/sipd/config/aula-sipd.example.conf \
 		--gateway-config product/console/gateway/config/aula-console.example.conf \
-		--install-prefix /run/aula-state --output $(PAYLOAD)
+		--output $(PAYLOAD)
 
 package-qemu:
 	@echo "QEMU payload packaging is unavailable for the synthetic machine model" >&2; exit 2

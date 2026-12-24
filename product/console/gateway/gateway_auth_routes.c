@@ -14,13 +14,8 @@ static int login_schema_valid(json_t *root, const char *username, const char *pa
       password != NULL && strlen(password) <= 256U;
 }
 
-typedef struct login_hash_snapshot {
-  aula_gateway_account account;
-  unsigned int revision;
-} login_hash_snapshot;
-
 static void snapshot_login_account(const aula_gateway *gateway, const char *username,
-                                   login_hash_snapshot *snapshot) {
+                                   aula_gateway_account *snapshot) {
   static const uint8_t salt_dummy[AULA_GATEWAY_SALT_BYTES] = {
       0x6c, 0x73, 0x32, 0x30, 0x30, 0x2d, 0x67, 0x61, 0x74, 0x65, 0x77, 0x61, 0x79, 0x2d, 0x76, 0x31};
   static const uint8_t hash_dummy[AULA_GATEWAY_HASH_BYTES] = {
@@ -28,31 +23,28 @@ static void snapshot_login_account(const aula_gateway *gateway, const char *user
       0xe2, 0xef, 0xa7, 0xdb, 0xce, 0x5d, 0xf2, 0xbc, 0x73, 0xf1, 0x82, 0xa9, 0x61, 0x39, 0xa6, 0x56};
   const aula_gateway_account *account = aula_gateway_find_account(gateway, username);
   (void)memset(snapshot, 0, sizeof(*snapshot));
-  snapshot->revision = gateway->account_revision;
   if (account != NULL) {
-    snapshot->account = *account;
+    *snapshot = *account;
   } else {
     /* nosemgrep - length bounded */
-    (void)memcpy(snapshot->account.salt, salt_dummy, sizeof(snapshot->account.salt));
+    (void)memcpy(snapshot->salt, salt_dummy, sizeof(snapshot->salt));
     /* nosemgrep - length bounded */
-    (void)memcpy(snapshot->account.password_hash, hash_dummy, sizeof(snapshot->account.password_hash));
+    (void)memcpy(snapshot->password_hash, hash_dummy, sizeof(snapshot->password_hash));
   }
 }
 
 static int login_account_unchanged(const aula_gateway *gateway, const char *username,
-                                   const login_hash_snapshot *snapshot) {
+                                   const aula_gateway_account *snapshot) {
   const aula_gateway_account *account = aula_gateway_find_account(gateway, username);
-  return snapshot->account.configured && gateway->account_revision == snapshot->revision &&
-      account != NULL && account->configured == snapshot->account.configured &&
-      account->role == snapshot->account.role &&
-      strcmp(account->username, snapshot->account.username) == 0 &&
-      gateway_secure_equal(account->salt, snapshot->account.salt, sizeof(account->salt)) &&
-      gateway_secure_equal(account->password_hash, snapshot->account.password_hash,
+  return snapshot->configured && account != NULL && account->configured == snapshot->configured &&
+      account->role == snapshot->role && strcmp(account->username, snapshot->username) == 0 &&
+      gateway_secure_equal(account->salt, snapshot->salt, sizeof(account->salt)) &&
+      gateway_secure_equal(account->password_hash, snapshot->password_hash,
                            sizeof(account->password_hash));
 }
 
 static int reserve_login_hash(aula_gateway *gateway, const char *username,
-                              const aula_gateway_request *request, login_hash_snapshot *snapshot,
+                              const aula_gateway_request *request, aula_gateway_account *snapshot,
                               aula_gateway_response *response) {
   unsigned int retry = 0U;
   int reserved = 0;
@@ -60,10 +52,10 @@ static int reserve_login_hash(aula_gateway *gateway, const char *username,
     gateway_write_error(response, 500U, "INTERNAL", "authentication state is unavailable");
     return 0;
   }
-  if (!gateway_auth_budget_take(gateway, username, request, &retry)) {
-    gateway_write_rate_limited(response, retry);
-  } else if (gateway->login_hash_active) {
+  if (gateway->login_hash_active) {
     gateway_write_rate_limited(response, 1U);
+  } else if (!gateway_auth_budget_take(gateway, username, request, &retry)) {
+    gateway_write_rate_limited(response, retry);
   } else {
     snapshot_login_account(gateway, username, snapshot);
     gateway->login_hash_active = 1;
@@ -82,7 +74,8 @@ int gateway_handle_login(aula_gateway *gateway, const aula_gateway_request *requ
   char csrf[65] = {0};
   char data[128] = {0};
   uint8_t candidate[AULA_GATEWAY_HASH_BYTES] = {0};
-  login_hash_snapshot snapshot;
+  aula_gateway_account snapshot;
+  uint64_t hashing_since, now;
   int derived = 0;
   (void)memset(&snapshot, 0, sizeof(snapshot));
   if (!gateway_request_origin_is_allowed(gateway, request)) {
@@ -102,24 +95,28 @@ int gateway_handle_login(aula_gateway *gateway, const aula_gateway_request *requ
   }
   (void)snprintf(authenticated_username, sizeof(authenticated_username), "%s", username);
   if (!reserve_login_hash(gateway, username, request, &snapshot, response)) goto cleanup;
-  derived = gateway_password_hash_candidate(password, snapshot.account.salt, candidate);
+  hashing_since = aula_gateway_clock_seconds();
+  derived = gateway_password_hash_candidate(password, snapshot.salt, candidate);
   if (!gateway_state_lock(gateway)) {
     gateway_write_error(response, 500U, "INTERNAL", "authentication state is unavailable");
     goto cleanup;
   }
   gateway->login_hash_active = 0;
-  if (!derived || !gateway_secure_equal(candidate, snapshot.account.password_hash, sizeof(candidate)) ||
+  /* Other requests ran during the hash and may have been seen later than this
+   * one arrived; judged by the arrival time they would look expired. */
+  now = request->now + (aula_gateway_clock_seconds() - hashing_since);
+  if (!derived || !gateway_secure_equal(candidate, snapshot.password_hash, sizeof(candidate)) ||
       !login_account_unchanged(gateway, authenticated_username, &snapshot)) {
     gateway_write_error(response, 401U, "AUTH_INVALID", "invalid credentials");
-  } else if (!gateway_session_slot_available(gateway, authenticated_username, snapshot.account.role,
-                                             request->now)) {
+  } else if (!gateway_session_slot_available(gateway, authenticated_username, snapshot.role,
+                                             now)) {
     gateway_write_error(response, 503U, "SESSION_LIMIT", "all session slots hold higher-privileged sessions");
-  } else if (gateway_new_session(gateway, authenticated_username, snapshot.account.role,
-      request->now, response->set_cookie, csrf) == NULL) {
+  } else if (gateway_new_session(gateway, authenticated_username, snapshot.role,
+      now, response->set_cookie, csrf) == NULL) {
     gateway_write_error(response, 500U, "INTERNAL", "session creation failed");
   } else {
     (void)snprintf(data, sizeof(data), "{\"csrf_token\":\"%s\",\"role\":%u}",
-                   csrf, (unsigned)snapshot.account.role);
+                   csrf, (unsigned)snapshot.role);
     gateway_write_success(response, 200U, data);
   }
   gateway_state_unlock(gateway);
@@ -136,7 +133,10 @@ cleanup:
 static int bootstrap_schema_valid(json_t *root, const char *username, const char *password, const char *code) {
   static const char *const keys[] = {"username", "password", "bootstrap_code"};
   return gateway_json_object_exact(root, keys, 3U) && gateway_is_safe_username(username) &&
-      password != NULL && code != NULL;
+      password != NULL && code != NULL &&
+      /* The hash's own bounds, checked here so that a typo costs no budget. */
+      /* Flawfinder: ignore - argument NUL-terminated */
+      strlen(password) >= 12U && strlen(password) <= 256U;
 }
 
 static int bootstrap_code_matches(const aula_gateway *gateway, const char *code) {

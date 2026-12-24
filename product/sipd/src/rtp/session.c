@@ -41,50 +41,6 @@ aula_status aula_rtp_identity_create(aula_bytes random_bytes, uint8_t payload_ty
   return AULA_STATUS_OK;
 }
 
-aula_status aula_rtp_session_create(const aula_rtp_port_pair *ports,
-                                      const aula_rtp_identity *identity,
-                                      aula_rtp_session **out_session) {
-  uint8_t payload_type = identity == NULL ? 0U : identity->payload_type;
-  uint8_t loopback[4] = {127U, 0U, 0U, 1U};
-  aula_rtp_session_policy policy;
-  (void)memset(&policy, 0, sizeof(policy));
-  policy.accepted_payloads.payload_types = &payload_type;
-  policy.accepted_payloads.payload_type_count = 1U;
-  policy.peer.bind_address = loopback;
-  policy.peer.bind_address_length = 4U;
-  policy.maximum_packet_bytes = AULA_SIPD_MAX_RTP_PACKET_BYTES;
-  return aula_rtp_session_create_with_policy(ports, identity, &policy, out_session);
-}
-
-aula_status aula_rtp_session_create_with_policy(const aula_rtp_port_pair *ports,
-                                                  const aula_rtp_identity *identity,
-                                                  const aula_rtp_session_policy *policy,
-                                                  aula_rtp_session **out_session) {
-  uint8_t loopback[4] = {127U, 0U, 0U, 1U};
-  const uint8_t *local_address;
-  uint8_t local_address_length;
-  aula_rtp_session *session;
-  aula_status status;
-  if (ports == NULL || ports->rtp_port == 0U || (ports->rtp_port & 1U) != 0U ||
-      (!ports->rtcp_mux && (ports->rtp_port == UINT16_MAX || ports->rtcp_port != (uint16_t)(ports->rtp_port + 1U))) ||
-      (ports->rtcp_mux && ports->rtcp_port != ports->rtp_port)) return AULA_STATUS_INVALID_ARGUMENT;
-  local_address = policy != NULL && policy->peer.bind_address_length != 0U ? policy->peer.bind_address : loopback;
-  local_address_length = policy != NULL && policy->peer.bind_address_length != 0U ? policy->peer.bind_address_length : 4U;
-  status = aula_rtp_session_init(identity, policy, &session);
-  if (status != AULA_STATUS_OK) return status;
-  status = aula_rtp_bind_pair(session, local_address, local_address_length, ports->rtp_port, ports->rtcp_mux);
-  if (status != AULA_STATUS_OK) {
-    aula_rtp_srtp_destroy(session);
-    free(session);
-    return status;
-  }
-  /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(session->local_address, local_address, local_address_length);
-  session->local_address_length = local_address_length;
-  *out_session = session;
-  return AULA_STATUS_OK;
-}
-
 aula_status aula_rtp_session_reserve(const aula_rtp_transport_config *transport,
                                        const aula_rtp_identity *identity,
                                        const aula_rtp_session_policy *policy,
@@ -128,6 +84,10 @@ aula_status aula_rtp_session_get_transport(const aula_rtp_session *session,
   return AULA_STATUS_OK;
 }
 
+void aula_rtp_session_release_source(aula_rtp_session *session) {
+  session->source_released = 1;
+}
+
 static aula_status aula_rtp_accept_source(aula_rtp_session *session,
                                             const aula_rtp_source *source,
                                             uint32_t ssrc) {
@@ -140,6 +100,8 @@ static aula_status aula_rtp_accept_source(aula_rtp_session *session,
     session->source_ssrc_learned = 1;
     return AULA_STATUS_OK;
   }
+  if (session->source_released != 0 && ssrc != session->source.ssrc)
+    session->source_ssrc_learned = 0;
   status = session->source_ssrc_learned ?
       aula_rtp_validate_source(&session->source, &observed, 0) :
       (session->source.address_length == observed.address_length &&
@@ -147,11 +109,15 @@ static aula_status aula_rtp_accept_source(aula_rtp_session *session,
        memcmp(session->source.address, observed.address,
               session->source.address_length) == 0 ?
           AULA_STATUS_OK : AULA_STATUS_SECURITY_ERROR);
-  if (status == AULA_STATUS_OK && !session->source_ssrc_learned) {
+  if (status != AULA_STATUS_OK) return status;
+  if (!session->source_ssrc_learned) {
     session->source.ssrc = observed.ssrc;
     session->source_ssrc_learned = 1;
+    session->sequence_initialized = 0;
+    session->sequence_window = UINT64_C(0);
   }
-  return status;
+  session->source_released = 0;
+  return AULA_STATUS_OK;
 }
 
 aula_status aula_rtp_session_accept(aula_rtp_session *session, const aula_rtp_source *source,
@@ -188,22 +154,6 @@ aula_status aula_rtp_session_accept(aula_rtp_session *session, const aula_rtp_so
   return AULA_STATUS_OK;
 }
 
-aula_status aula_rtp_session_authorize_rebind(aula_rtp_session *session,
-                                                const aula_rtp_rebind_authorization *authorization) {
-  const aula_rtp_source *peer;
-  if (session == NULL || authorization == NULL || authorization->reason_code == NULL ||
-      authorization->reason_code[0] == '\0' || !aula_rtp_source_is_valid(&authorization->approved_peer)) return AULA_STATUS_INVALID_ARGUMENT;
-  peer = &authorization->approved_peer;
-  if (!session->source_locked || !session->symmetric_rtp_enabled ||
-      authorization->authorization_epoch <= session->rebind_epoch || peer->ssrc == session->identity.ssrc) return AULA_STATUS_PERMISSION_DENIED;
-  session->source = *peer;
-  session->source_ssrc_learned = 1;
-  session->rebind_epoch = authorization->authorization_epoch;
-  session->sequence_initialized = 0;
-  session->sequence_window = UINT64_C(0);
-  return AULA_STATUS_OK;
-}
-
 aula_status aula_rtp_session_authorize_remote_target(
     aula_rtp_session *session,
     const aula_rtp_remote_target_authorization *authorization) {
@@ -235,13 +185,6 @@ aula_status aula_rtp_session_authorize_remote_target(
   session->remote_target_epoch = authorization->authorization_epoch;
   session->remote_target_set = 1;
   return AULA_STATUS_OK;
-}
-
-aula_status aula_rtp_session_configure_srtp(
-    aula_rtp_session *session, const aula_rtp_srtp_config *config) {
-  const aula_rtp_srtp_limits limits = {
-      AULA_RTP_SRTP_MAX_RTP_LIFETIME, AULA_RTP_SRTP_MAX_RTP_LIFETIME};
-  return aula_rtp_srtp_configure(session, config, &limits);
 }
 
 aula_status aula_rtp_session_configure_srtp_with_limits(

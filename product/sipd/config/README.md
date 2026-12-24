@@ -29,6 +29,6 @@ The configuration parser is strict:
   account and must not be group- or world-writable. Secret files additionally
   require mode `0600` or stricter.
 
-Configuration loading creates an immutable per-call snapshot. Reloaded settings
-apply only to a subsequent call. Diagnostics use the redacted formatter and
+The file is read once, at start. Settings saved in the console apply to the next
+call and are kept in `settings_file`. Diagnostics use the redacted formatter and
 never print full SIP URIs, secret paths, credential values, or source details.

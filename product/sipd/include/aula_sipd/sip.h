@@ -10,7 +10,7 @@ extern "C" {
 
 struct aula_sip_endpoint_config;
 
-#define AULA_SIP_DRIVER_VTABLE_VERSION 2U
+#define AULA_SIP_DRIVER_VTABLE_VERSION 3U
 #define AULA_SIP_MAX_DIALOG_ID_BYTES 128U
 #define AULA_SIP_MAX_ROUTE_COUNT 8U
 #define AULA_SIP_MAX_ROUTE_URI_BYTES 512U
@@ -89,6 +89,11 @@ typedef enum aula_sip_event_kind {
    * for example because an RFC 4028 session refresh expired. */
   AULA_SIP_EVENT_SESSION_TERMINATED
 } aula_sip_event_kind;
+
+/* reason_code of a TRANSPORT_ERROR that another attempt cannot repair: the
+ * peer's certificate is not trusted or names another host. */
+#define AULA_SIP_REASON_CERTIFICATE_REJECTED "certificate_rejected"
+#define AULA_SIP_REASON_CONNECTION_LOST "connection_lost"
 
 typedef struct aula_sip_digest_challenge {
   const char *realm;
@@ -208,13 +213,6 @@ typedef struct aula_sip_invite_request {
   aula_deadline deadline;
 } aula_sip_invite_request;
 
-typedef struct aula_sip_reinvite_request {
-  aula_bytes local_sdp;
-  uint32_t cseq_number;
-  uint32_t max_retransmissions;
-  aula_deadline deadline;
-} aula_sip_reinvite_request;
-
 typedef struct aula_sip_digest_response {
   const aula_sip_digest_challenge *challenge;
   aula_bytes response;
@@ -259,9 +257,6 @@ typedef struct aula_sip_driver_vtable {
                               void *dialog, uint32_t cseq_number);
   aula_status (*send_bye)(void *implementation_context, void *instance,
                            void *dialog, uint32_t cseq_number);
-  aula_status (*start_reinvite)(void *implementation_context, void *instance,
-                                 void *dialog,
-                                 const aula_sip_reinvite_request *request);
   aula_status (*answer_reinvite)(void *implementation_context, void *instance,
                                   void *dialog, aula_bytes answer_sdp,
                                   const aula_sip_transaction_identity *request_transaction);
@@ -317,10 +312,9 @@ typedef struct aula_sip_driver aula_sip_driver;
 
 aula_status aula_sip_parse_dial_target(const char *uri,
                                           aula_sip_dial_target *out_target);
-/* Emits only fixed classification tokens, never user, host, meeting, passcode,
- * host-key, port, or credential material. */
-aula_status aula_sip_format_redacted_dial_target(
-    const aula_sip_dial_target *target, aula_mutable_bytes *output);
+/* The rule for sip.registrar_uri: a URI that could be dialled, on no HTTP host
+ * name. Configuration, settings and driver all apply it. */
+int aula_sip_registrar_uri_is_valid(const char *uri);
 
 /* This boundary intentionally exposes no third-party SIP-library types. */
 aula_status aula_sip_adapter_create(const aula_sip_endpoint_config *config,
@@ -339,9 +333,6 @@ aula_status aula_sip_adapter_attach_driver(aula_sip_adapter *adapter,
 aula_status aula_sip_adapter_ingest_driver_event(aula_sip_adapter *adapter,
                                                     aula_sip_dialog *dialog,
                                                     const aula_sip_event *event);
-aula_status aula_sip_adapter_authorize_resolved_peer(
-    aula_sip_adapter *adapter, const aula_sip_transport_info *peer,
-    int is_fallback);
 /* Replaces only the remote dial target while the adapter has no live dialog.
  * This is the typed-origination seam: callers must construct the URI through
  * the Zoom dial builder, and the adapter validates and copies it immediately. */
@@ -351,11 +342,8 @@ void aula_sip_adapter_clear_outbound_target(aula_sip_adapter *adapter);
 aula_status aula_sip_adapter_start_invite(aula_sip_adapter *adapter,
                                             aula_bytes local_sdp,
                                             aula_sip_dialog **out_dialog);
-aula_status aula_sip_adapter_send_ack(aula_sip_dialog *dialog);
 aula_status aula_sip_adapter_send_cancel(aula_sip_dialog *dialog);
 aula_status aula_sip_adapter_send_bye(aula_sip_dialog *dialog);
-aula_status aula_sip_adapter_start_reinvite(aula_sip_dialog *dialog,
-                                              aula_bytes local_sdp);
 aula_status aula_sip_adapter_answer_reinvite(aula_sip_dialog *dialog,
                                                aula_bytes answer_sdp);
 aula_status aula_sip_adapter_reject_reinvite(aula_sip_dialog *dialog,
@@ -366,8 +354,6 @@ aula_status aula_sip_adapter_poll(aula_sip_adapter *adapter,
 aula_status aula_sip_adapter_get_registration_status(
     const aula_sip_adapter *adapter,
     aula_sip_registration_status *out_status);
-aula_status aula_sip_dialog_get_update(const aula_sip_dialog *dialog,
-                                         aula_sip_dialog_update *out_update);
 void aula_sip_dialog_destroy(aula_sip_dialog *dialog);
 void aula_sip_adapter_destroy(aula_sip_adapter *adapter);
 void aula_sip_driver_destroy(aula_sip_driver *driver);

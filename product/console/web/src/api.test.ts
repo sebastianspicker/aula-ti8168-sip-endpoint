@@ -32,3 +32,30 @@ describe('ConsoleApi session end', () => {
     expect(ended).not.toHaveBeenCalled()
   })
 })
+
+describe('ConsoleApi CSRF recovery', () => {
+  const invalid = () => reply(403, { revision: 1, ok: false, error: { code: 'CSRF_INVALID', message: 'CSRF token is invalid' } })
+  const session = (csrf_token: string) => reply(200, { revision: 1, ok: true, data: { role: 1, csrf_token } })
+
+  it('refreshes the session once and reports the error without repeating the action', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(invalid()).mockResolvedValueOnce(session('new-token'))
+    vi.stubGlobal('fetch', fetch)
+    const api = new ConsoleApi()
+    const refreshed = vi.fn()
+    api.onSessionRefreshed = refreshed
+    await expect(api.hangup()).rejects.toEqual({
+      code: 'CSRF_INVALID', status: 403, message: 'CSRF token is invalid. The session was refreshed, try again.'
+    })
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(fetch.mock.calls[1][0]).toBe('/zoom/api/v1/auth/session')
+    expect(refreshed).toHaveBeenCalledWith('viewer')
+    expect(api.previewStreamHeaders()).toEqual({ 'X-CSRF-Token': 'new-token' })
+  })
+
+  it('reports the original error when the refresh fails', async () => {
+    const fetch = vi.fn<typeof globalThis.fetch>().mockResolvedValueOnce(invalid()).mockRejectedValueOnce(new TypeError('offline'))
+    vi.stubGlobal('fetch', fetch)
+    await expect(new ConsoleApi().hangup()).rejects.toMatchObject({ code: 'CSRF_INVALID', message: 'CSRF token is invalid' })
+    expect(fetch).toHaveBeenCalledTimes(2)
+  })
+})

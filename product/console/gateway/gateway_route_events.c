@@ -4,6 +4,7 @@
 
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 static int event_message_valid(const char *message) {
@@ -70,6 +71,12 @@ int gateway_record_events(aula_gateway *gateway, const char *body) {
   size_t i;
   if (root == NULL) return 0;
   events = json_object_get(root, "events");
+  /* Ids carry the daemon's revision, so a snapshot older than the newest held
+   * event comes from a restarted daemon. */
+  if (gateway->events[0].used &&
+      (unsigned long long)json_integer_value(json_object_get(root, "revision")) <
+          strtoull(gateway->events[0].id + 11, NULL, 10))
+    (void)memset(gateway->events, 0, sizeof(gateway->events));
   for (i = 0U; i < json_array_size(events); ++i) {
     json_t *item = json_array_get(events, i);
     const char *id = json_string_value(json_object_get(item, "id"));

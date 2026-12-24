@@ -108,7 +108,8 @@ aula_status aula_call_config_get_runtime_options(
   out_sip->limits.maximum_message_bytes = view->limits.sip_message_bytes;
   out_sip->limits.maximum_sdp_bytes = view->limits.sdp_bytes;
   out_sip->limits.maximum_header_count = 128U;
-  out_sip->limits.maximum_transaction_count = 16U;
+  /* Over UDP an answered request counts for another 32 s. */
+  out_sip->limits.maximum_transaction_count = 64U;
   out_sip->limits.maximum_dialog_count = 2U;
   out_sip->limits.maximum_digest_challenges_per_dialog = 2U;
   out_sip->allow_tcp_fallback = view->transport == AULA_TRANSPORT_UDP;

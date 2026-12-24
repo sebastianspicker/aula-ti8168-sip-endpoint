@@ -30,13 +30,18 @@ fi
 actual=$(shasum -a 256 "$archive" | awk '{print $1}')
 # Drop a bad cached download so the next run fetches it again.
 [ "$actual" = "$digest" ] || { rm -f "$archive"; echo "nginx archive digest mismatch" >&2; exit 1; }
-if python3 - "$build/build.json" "$prefix/sbin/nginx" "$digest" <<'PY'
+recipe=$(shasum -a 256 "$0" | awk '{print $1}')
+if python3 - "$build/build.json" "$prefix/sbin/nginx" "$digest" "$recipe" <<'PY'
 from pathlib import Path
-import hashlib, json, sys
+import hashlib, json, subprocess, sys
 try:
     record=json.loads(Path(sys.argv[1]).read_text())
     assert record['source_sha256']==sys.argv[3]
+    assert record['recipe_sha256']==sys.argv[4]
     assert record['binary_sha256']==hashlib.sha256(Path(sys.argv[2]).read_bytes()).hexdigest()
+    # A library upgrade can leave an unchanged binary that no longer starts.
+    version=subprocess.run([sys.argv[2],'-V'],capture_output=True,text=True)
+    assert version.returncode==0 and version.stderr==record['configuration']
 except (OSError, ValueError, KeyError, AssertionError):
     raise SystemExit(1)
 PY
@@ -59,11 +64,12 @@ ld_opts=$(pkg-config --libs openssl)
     make -j "${NGINX_JOBS:-4}"
     make install
 )
-python3 - "$build/build.json" "$prefix/sbin/nginx" "$version" "$digest" "$source_dir" <<'PY'
+python3 - "$build/build.json" "$prefix/sbin/nginx" "$version" "$digest" "$source_dir" "$recipe" <<'PY'
 from pathlib import Path
 import hashlib, json, subprocess, sys
 path=Path(sys.argv[2])
 record={'version':sys.argv[3], 'source_sha256':sys.argv[4], 'source_directory':sys.argv[5],
+        'recipe_sha256':sys.argv[6],
         'binary_sha256':hashlib.sha256(path.read_bytes()).hexdigest(),
         'configuration':subprocess.run([str(path),'-V'],capture_output=True,text=True,check=True).stderr}
 Path(sys.argv[1]).write_text(json.dumps(record,indent=2)+'\n')

@@ -198,8 +198,7 @@ int gateway_schema_oem_credentials(const char *body);
 int gateway_serialize_json(json_t *value, char *output, size_t capacity);
 int gateway_json_value_is_safe(json_t *value);
 int gateway_opaque_export_id(const char *path);
-int gateway_shape_status_route(const aula_gateway *gateway, const char *path,
-                               const char *input, char *output, size_t capacity);
+int gateway_shape_status_route(const char *path, const char *input, char *output, size_t capacity);
 
 /* ---- gateway_route_events.c: call-state event validation and history ---- */
 
@@ -224,7 +223,7 @@ int gateway_install_account(aula_gateway *gateway, const char *username, aula_ga
 
 int gateway_write_users(aula_gateway *gateway, aula_gateway_response *response);
 int gateway_handle_user_mutation(aula_gateway *gateway, aula_gateway_session *session,
-                                 const aula_gateway_request *request,
+                                 const aula_gateway_request *request, route_plan *plan,
                                  aula_gateway_response *response, char revoked_username[33]);
 
 /* ---- gateway_auth_routes.c: login and bootstrap ---- */
@@ -256,7 +255,8 @@ int gateway_local_response(aula_gateway *gateway, aula_gateway_session *session,
                            const aula_gateway_request *request, const route_plan *plan,
                            aula_gateway_response *response);
 int gateway_backend_control_reply(aula_gateway_control_fn control, void *context,
-                                  const route_plan *plan, char backend[1024]);
+                                  const route_plan *plan,
+                                  char backend[GATEWAY_LSZ1_MAX_PAYLOAD + 1U]);
 int gateway_finish_backend_response(aula_gateway *gateway, const aula_gateway_session *identity,
                                     aula_gateway_session *live_session,
                                     const aula_gateway_request *request, const route_plan *plan,

@@ -14,6 +14,12 @@ uint64_t endpoint_deadline_after(uint64_t left, uint64_t right) {
   return UINT64_MAX - left < right ? UINT64_MAX : left + right;
 }
 
+uint64_t endpoint_deadline_in(uint64_t seconds) {
+  uint64_t now;
+  return aula_platform_monotonic_now(&now) != AULA_STATUS_OK ? 0U :
+      endpoint_deadline_after(now, seconds * UINT64_C(1000000000));
+}
+
 static void endpoint_consider_deadline(uint64_t candidate,
                                        uint64_t *deadline_ns) {
   if (candidate != 0U && candidate < *deadline_ns) *deadline_ns = candidate;
@@ -103,6 +109,19 @@ aula_status endpoint_create_adapter(aula_endpoint *endpoint,
   return status;
 }
 
+/* The INVITE never left, so there is no answer to wait for. */
+static aula_status endpoint_end_unsent_call(aula_endpoint *endpoint) {
+  aula_status status = aula_call_apply_event(
+      endpoint->call, AULA_CALL_EVENT_TRANSIENT_FAILURE, NULL);
+  if (status == AULA_STATUS_OK)
+    status = aula_call_apply_event(endpoint->call,
+                                   AULA_CALL_EVENT_LOCAL_HANGUP, NULL);
+  if (status == AULA_STATUS_OK)
+    status = aula_call_apply_event(endpoint->call,
+                                   AULA_CALL_EVENT_TERMINATION_COMPLETE, NULL);
+  return status;
+}
+
 aula_status endpoint_begin_invite(aula_endpoint *endpoint, int initial) {
   uint8_t offer_data[AULA_SIPD_MAX_SDP_BYTES];
   aula_mutable_bytes offer = {offer_data, sizeof(offer_data), 0U};
@@ -133,17 +152,24 @@ aula_status endpoint_begin_invite(aula_endpoint *endpoint, int initial) {
   if (status != AULA_STATUS_OK) {
     endpoint->last_endpoint_error = status;
     if (initial != 0) {
-      (void)aula_call_apply_event(endpoint->call,
-                                   AULA_CALL_EVENT_TRANSIENT_FAILURE, NULL);
-      (void)aula_call_apply_event(endpoint->call,
-                                   AULA_CALL_EVENT_LOCAL_HANGUP, NULL);
+      (void)endpoint_end_unsent_call(endpoint);
     }
     endpoint->invite_deadline_ns = 0U;
     endpoint_release_media(endpoint);
     endpoint_retire_dialog(endpoint);
   }
-  (void)memset(offer_data, 0, sizeof(offer_data));
+  endpoint_secure_zero(offer_data, sizeof(offer_data));
   return status;
+}
+
+static aula_status endpoint_create_call(const aula_endpoint *endpoint,
+                                        aula_call **out_call) {
+  aula_call_backoff policy;
+  aula_status status = aula_call_create(out_call);
+  if (status == AULA_STATUS_OK) status = aula_call_get_backoff(*out_call, &policy);
+  if (status != AULA_STATUS_OK) return status;
+  policy.maximum_attempts = endpoint->view->sip_max_reconnect_attempts;
+  return aula_call_set_backoff_policy(*out_call, &policy);
 }
 
 static aula_status endpoint_load_configuration(aula_endpoint *endpoint,
@@ -175,9 +201,24 @@ static aula_status endpoint_create_resources(aula_endpoint *endpoint,
                                               const aula_log_config *log_config,
                                               const aula_endpoint_options *options) {
   aula_status status = aula_log_create(log_config, &endpoint->logger);
-  if (status == AULA_STATUS_OK) status = aula_call_create(&endpoint->call);
+  if (status == AULA_STATUS_OK) status = endpoint_create_call(endpoint, &endpoint->call);
+  if (status == AULA_STATUS_OK) aula_log_use_for_diagnostics(endpoint->logger);
   if (status == AULA_STATUS_OK) status = endpoint_create_adapter(endpoint, options);
   if (status == AULA_STATUS_OK) status = endpoint_create_control(endpoint);
+  return status;
+}
+
+aula_status aula_endpoint_check_config(const aula_config *config) {
+  aula_endpoint *endpoint;
+  aula_log_config log_config;
+  aula_status status;
+  if (config == NULL) return AULA_STATUS_INVALID_ARGUMENT;
+  endpoint = (aula_endpoint *)calloc(1U, sizeof(*endpoint));
+  if (endpoint == NULL) return AULA_STATUS_INTERNAL_ERROR;
+  status = endpoint_load_configuration(endpoint, config, &log_config);
+  if (status == AULA_STATUS_OK)
+    status = aula_sip_adapter_create(&endpoint->sip_config, &endpoint->adapter);
+  aula_endpoint_destroy(endpoint);
   return status;
 }
 
@@ -206,25 +247,13 @@ aula_status aula_endpoint_create(const aula_config *config,
   return AULA_STATUS_OK;
 }
 
-aula_status aula_endpoint_start(aula_endpoint *endpoint) {
-  aula_status status;
-  if (endpoint == NULL || endpoint->started != 0) return AULA_STATUS_STATE_ERROR;
-  if (endpoint->view->enable_public_network == 0 || endpoint->driver == NULL) {
-    return AULA_STATUS_UNSUPPORTED;
-  }
-  status = endpoint_begin_invite(endpoint, 1);
-  if (status == AULA_STATUS_OK) endpoint->started = 1;
-  endpoint_refresh_status(endpoint);
-  return status;
-}
-
-static int endpoint_can_originate(const aula_endpoint *endpoint) {
+int endpoint_is_quiet(const aula_endpoint *endpoint) {
   aula_call_state state;
   if (endpoint == NULL || endpoint->dialog != NULL || endpoint->media != NULL ||
       endpoint->pending_media != NULL) return 0;
   state = aula_call_get_state(endpoint->call);
   return state == AULA_CALL_IDLE || state == AULA_CALL_TERMINATED ||
-         state == AULA_CALL_TERMINAL_FAILURE;
+         state == AULA_CALL_TERMINAL_FAILURE || state == AULA_CALL_STOPPED;
 }
 
 static int endpoint_invite_deadline_due(const aula_endpoint *endpoint,
@@ -237,11 +266,35 @@ static int endpoint_invite_deadline_due(const aula_endpoint *endpoint,
 }
 
 static void endpoint_expire_invite(aula_endpoint *endpoint) {
+  int rings = aula_call_get_state(endpoint->call) == AULA_CALL_EARLY;
   endpoint->invite_deadline_ns = 0U;
-  if (endpoint->dialog != NULL) {
-    (void)aula_sip_adapter_send_cancel(endpoint->dialog);
+  if (endpoint->dialog != NULL &&
+      aula_sip_adapter_send_cancel(endpoint->dialog) == AULA_STATUS_OK && rings) {
+    /* The peer may pick up before the CANCEL arrives. That answer still needs
+     * an ACK and a BYE, so the dialog stays until the peer has confirmed. */
+    endpoint_release_media(endpoint);
+    (void)aula_call_apply_event(endpoint->call, AULA_CALL_EVENT_TIMEOUT, NULL);
+    endpoint_await_close(endpoint);
+    return;
   }
   endpoint_retry(endpoint, 0U);
+}
+
+static int deadline_is_due(uint64_t deadline, uint64_t now) {
+  return deadline != 0U && now >= deadline;
+}
+
+static void endpoint_poll_call_deadlines(aula_endpoint *endpoint, uint64_t now) {
+  if (deadline_is_due(endpoint->stable_deadline_ns, now)) {
+    endpoint->stable_deadline_ns = 0U;
+    aula_call_reset_backoff(endpoint->call);
+  }
+  /* RFC 3261 14.2: without an ACK for its answer the call is over. */
+  if (deadline_is_due(endpoint->reinvite_deadline_ns, now))
+    endpoint_media_failure(endpoint);
+  if (deadline_is_due(endpoint->close_deadline_ns, now))
+    (void)endpoint_lose_call(endpoint);
+  if (endpoint_invite_deadline_due(endpoint, now)) endpoint_expire_invite(endpoint);
 }
 
 static aula_status endpoint_reset_terminated_call(aula_endpoint *endpoint) {
@@ -249,8 +302,10 @@ static aula_status endpoint_reset_terminated_call(aula_endpoint *endpoint) {
   aula_call_state state = aula_call_get_state(endpoint->call);
   if (state != AULA_CALL_TERMINATED && state != AULA_CALL_TERMINAL_FAILURE)
     return AULA_STATUS_OK;
-  if (aula_call_create(&replacement) != AULA_STATUS_OK)
+  if (endpoint_create_call(endpoint, &replacement) != AULA_STATUS_OK) {
+    aula_call_destroy(replacement);
     return AULA_STATUS_INTERNAL_ERROR;
+  }
   aula_call_destroy(endpoint->call);
   endpoint->call = replacement;
   endpoint->started = 0;
@@ -274,12 +329,7 @@ static aula_status endpoint_finish_failed_retry(aula_endpoint *endpoint,
   endpoint->invite_deadline_ns = 0U;
   endpoint->retry_deadline_ns = 0U;
   aula_sip_adapter_clear_outbound_target(endpoint->adapter);
-  status = aula_call_apply_event(endpoint->call,
-                                  AULA_CALL_EVENT_TRANSIENT_FAILURE, NULL);
-  if (status == AULA_STATUS_OK) {
-    status = aula_call_apply_event(endpoint->call,
-                                    AULA_CALL_EVENT_LOCAL_HANGUP, NULL);
-  }
+  status = endpoint_end_unsent_call(endpoint);
   endpoint_refresh_status(endpoint);
   return status == AULA_STATUS_OK ? AULA_STATUS_AGAIN : status;
 }
@@ -295,7 +345,7 @@ aula_status aula_endpoint_originate(
     return AULA_STATUS_UNSUPPORTED;
   status = endpoint_settings_allow_originate(endpoint);
   if (status != AULA_STATUS_OK) return status;
-  if (!endpoint_can_originate(endpoint)) return AULA_STATUS_STATE_ERROR;
+  if (!endpoint_is_quiet(endpoint)) return AULA_STATUS_STATE_ERROR;
   if (request->profile != endpoint->sip_config.profile)
     return AULA_STATUS_SECURITY_ERROR;
   endpoint->last_endpoint_error = AULA_STATUS_OK;
@@ -345,7 +395,14 @@ aula_status aula_endpoint_poll(aula_endpoint *endpoint, aula_deadline deadline) 
         media_descriptor_count);
   }
   status = aula_sip_adapter_poll(endpoint->adapter, effective);
-  if (status != AULA_STATUS_OK && status != AULA_STATUS_AGAIN) return status;
+  if (status != AULA_STATUS_OK && status != AULA_STATUS_AGAIN) {
+    /* During a call the error ends that call; otherwise SIP itself failed. */
+    if (endpoint->dialog == NULL) return status;
+    endpoint->last_endpoint_error = status;
+    (void)endpoint_lose_call(endpoint);
+    endpoint_refresh_status(endpoint);
+    return AULA_STATUS_AGAIN;
+  }
   endpoint_poll_media(endpoint, effective);
   if (aula_platform_monotonic_now(&now) != AULA_STATUS_OK) {
     return AULA_STATUS_IO_ERROR;
@@ -370,7 +427,7 @@ aula_status aula_endpoint_poll(aula_endpoint *endpoint, aula_deadline deadline) 
       return status;
     }
   }
-  if (endpoint_invite_deadline_due(endpoint, now)) endpoint_expire_invite(endpoint);
+  endpoint_poll_call_deadlines(endpoint, now);
   endpoint_refresh_status(endpoint);
   return AULA_STATUS_AGAIN;
 }
@@ -397,10 +454,12 @@ void aula_endpoint_destroy(aula_endpoint *endpoint) {
     (void)aula_call_apply_event(endpoint->call, AULA_CALL_EVENT_SHUTDOWN, NULL);
   }
   aula_control_server_destroy(endpoint->control);
-  aula_sip_adapter_destroy(endpoint->adapter);
+  /* The driver signs off at the proxy with the adapter's settings. */
   aula_sip_driver_destroy(endpoint->driver);
+  aula_sip_adapter_destroy(endpoint->adapter);
   endpoint_log(endpoint, AULA_LOG_NOTICE, "destroyed", "orderly_stop");
   aula_call_destroy(endpoint->call);
+  aula_log_use_for_diagnostics(NULL);
   aula_log_destroy(endpoint->logger);
   aula_call_config_destroy(endpoint->snapshot);
   (void)memset(endpoint, 0, sizeof(*endpoint));

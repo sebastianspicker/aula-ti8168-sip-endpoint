@@ -62,6 +62,27 @@ def check_alias(qemu: Path) -> None:
         qtest_command(qtest, "readb 0x4700001c", "OK 0x000000000000005a")
 
 
+def check_uart_reset(qemu: Path) -> None:
+    # LCR 0xbf selects configuration mode B, where offset 8 is EFR.
+    lcr, efr = "0x4802000c", "0x48020008"
+    with qtest_pair(qemu, "ti8168-mediaboard", "aula-uart-reset-", "UART reset") as (qtest, qmp):
+        qtest_command(qtest, f"writeb {lcr} 0xbf")
+        qtest_command(qtest, f"writeb {efr} 0x10")
+        qtest_command(qtest, f"readb {efr}", "OK 0x0000000000000010")
+        send_json(qmp, {"execute": "system_reset"})
+        reset_seen = return_seen = False
+        for _ in range(64):
+            response = json.loads(recv_line(qmp))
+            reset_seen |= response.get("event") == "RESET"
+            return_seen |= response == {"return": {}}
+            if reset_seen and return_seen:
+                break
+        else:
+            raise RuntimeError("UART reset did not complete")
+        qtest_command(qtest, f"writeb {lcr} 0xbf")
+        qtest_command(qtest, f"readb {efr}", "OK 0x0000000000000000")
+
+
 def check_rejections(qemu: Path, directory: Path) -> None:
     short = directory / "short.bin"
     long = directory / "long.bin"
@@ -69,27 +90,30 @@ def check_rejections(qemu: Path, directory: Path) -> None:
     short.write_bytes(bytes(4095))
     long.write_bytes(bytes(4097))
     os.mkfifo(fifo)
-    properties = [
-        f"control-init-file={directory / 'missing.bin'}",
-        f"control-init-file={directory}",
-        f"control-init-file={short}",
-        f"control-init-file={long}",
-        f"control-init-file={fifo}",
-        "early-uart-base=0x47000001",
-        "early-uart-base=0xfffffff0",
-        "early-uart-base=0x100000000",
-        "early-uart-base=0x80000000",
-        "early-uart-base=0x48020000",
-        "early-uart-base=0x48140000",
+    size = "must be a regular file of exactly 0x1000 bytes"
+    aligned = "must be a 0x20-aligned ARM32 address"
+    overlap = "early-uart-base overlaps mapped memory"
+    cases = [
+        (f"control-init-file={directory / 'missing.bin'}", "Could not open"),
+        (f"control-init-file={directory}", size),
+        (f"control-init-file={short}", size),
+        (f"control-init-file={long}", size),
+        (f"control-init-file={fifo}", size),
+        ("early-uart-base=0x47000001", aligned),
+        ("early-uart-base=0xfffffff0", aligned),
+        ("early-uart-base=0x100000000", aligned),
+        ("early-uart-base=0x80000000", overlap),
+        ("early-uart-base=0x48020000", overlap),
+        ("early-uart-base=0x48140000", overlap),
     ]
-    for prop in properties:
+    for prop, message in cases:
         result = subprocess.run(
             [str(qemu), "-machine", "ti8168-mediaboard," + prop,
              "-accel", "qtest", "-display", "none", "-serial", "none", "-nic", "none"],
             stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
             check=False,
         )
-        if result.returncode == 0 or not result.stderr.strip():
+        if result.returncode != 1 or message not in result.stderr:
             raise RuntimeError(f"invalid bootstrap input accepted: {prop}")
 
 
@@ -102,8 +126,9 @@ def main() -> int:
         root = Path(directory)
         check_control(qemu, root)
         check_alias(qemu)
+        check_uart_reset(qemu)
         check_rejections(qemu, root)
-    print("CONTROL seed, halfword access, reset, UART alias and invalid-input probes passed.")
+    print("CONTROL seed, halfword access, reset, UART alias/reset and invalid-input probes passed.")
     return 0
 
 

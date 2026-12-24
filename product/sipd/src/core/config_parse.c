@@ -3,6 +3,7 @@
 #endif
 #define _POSIX_C_SOURCE 200809L
 #include "config_private.h"
+#include "../sip/adapter_internal.h"
 #include "aula_sipd/media_aec.h"
 #include <ctype.h>
 #include <errno.h>
@@ -247,7 +248,7 @@ static aula_status apply_runtime_key(aula_config *config, config_key key, const 
   if (key == CONFIG_RUNTIME_PID_FILE) return copy_value(config->pid_file, sizeof(config->pid_file), value, 0);
   if (key == CONFIG_RUNTIME_SETTINGS_FILE) return copy_value(
       config->runtime_settings_file, sizeof(config->runtime_settings_file), value, 1);
-  if (key == CONFIG_RUNTIME_LOG_SUMMARY_INTERVAL) { aula_status status = parse_nonzero_u32(value, UINT32_MAX, &parsed); if (status == AULA_STATUS_OK) config->view.log_summary_interval_seconds = parsed; return status; }
+  if (key == CONFIG_RUNTIME_LOG_SUMMARY_INTERVAL) { aula_status status = parse_nonzero_u32(value, 86400U, &parsed); if (status == AULA_STATUS_OK) config->view.log_summary_interval_seconds = parsed; return status; }
   if (key == CONFIG_RUNTIME_LOG_SINK) { if (strcmp(value, "stderr") == 0) { config->view.log_sink = AULA_LOG_SINK_STDERR; return AULA_STATUS_OK; } if (strcmp(value, "syslog") == 0) { config->view.log_sink = AULA_LOG_SINK_SYSLOG; return AULA_STATUS_OK; } }
   if (key == CONFIG_RUNTIME_LOG_LEVEL) { static const char *const names[] = {"debug", "info", "notice", "warning", "error"}; size_t index; for (index = 0U; index < sizeof(names) / sizeof(names[0]); ++index) if (strcmp(value, names[index]) == 0) { config->view.log_level = (aula_log_level)index; return AULA_STATUS_OK; } }
   return AULA_STATUS_INVALID_DATA;
@@ -273,8 +274,8 @@ static aula_status apply_sip_flag_key(aula_config *config, config_key key, const
 }
 static aula_status apply_sip_limit_key(aula_config *config, config_key key, const char *value) {
   uint32_t parsed;
-  if (key == CONFIG_SIP_TRANSACTION_TIMEOUT) { aula_status status = parse_nonzero_u32(value, 300000U, &parsed); if (status == AULA_STATUS_OK) config->transaction_timeout_ms = parsed; return status; }
-  if (key == CONFIG_SIP_MAX_RETRANSMISSIONS || key == CONFIG_SIP_MAX_RECONNECT_ATTEMPTS) { aula_status status = parse_u32(value, &parsed); if (status != AULA_STATUS_OK || parsed > 32U) return AULA_STATUS_INVALID_DATA; if (key == CONFIG_SIP_MAX_RETRANSMISSIONS) config->max_retransmissions = parsed; else config->view.limits.reconnect_attempts = parsed; return AULA_STATUS_OK; }
+  if (key == CONFIG_SIP_TRANSACTION_TIMEOUT) { aula_status status = parse_nonzero_u32(value, AULA_SIP_MAX_TIMEOUT_MS, &parsed); if (status == AULA_STATUS_OK) config->transaction_timeout_ms = parsed; return status; }
+  if (key == CONFIG_SIP_MAX_RETRANSMISSIONS || key == CONFIG_SIP_MAX_RECONNECT_ATTEMPTS) { aula_status status = parse_u32(value, &parsed); if (status != AULA_STATUS_OK || parsed > (key == CONFIG_SIP_MAX_RETRANSMISSIONS ? AULA_SIP_MAX_RETRANSMISSIONS : 32U)) return AULA_STATUS_INVALID_DATA; if (key == CONFIG_SIP_MAX_RETRANSMISSIONS) config->max_retransmissions = parsed; else config->view.limits.reconnect_attempts = parsed; return AULA_STATUS_OK; }
   return AULA_STATUS_CONFIGURATION_ERROR;
 }
 static aula_status apply_sip_key(aula_config *config, config_key key, const char *value) {

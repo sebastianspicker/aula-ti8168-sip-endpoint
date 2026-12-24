@@ -1,9 +1,10 @@
 import { useEffect, useState, type RefObject } from 'react'
 import { api } from '../api'
+import { PreviewController, type PreviewPlayerState } from './previewController'
 
 export const PREVIEW_STREAM_PATH = '/zoom/api/v1/media/preview.flv'
 
-export type PreviewPlayerState = 'idle' | 'loading' | 'playing' | 'unsupported' | 'error'
+export type { PreviewPlayerState }
 
 export function usePreviewPlayer(
   video: RefObject<HTMLVideoElement | null>,
@@ -18,26 +19,22 @@ export function usePreviewPlayer(
       return
     }
     if (streamPath !== PREVIEW_STREAM_PATH || video.current === null) {
-      setState('error')
-      return
-    }
-    const headers = api.previewStreamHeaders()
-    if (headers === null) {
-      setState('error')
+      setState('unavailable')
       return
     }
 
-    let active = true
-    let destroy: (() => void) | null = null
-    setState('loading')
-    void import('mpegts.js').then(({ default: mpegts }) => {
-      if (!active || video.current === null) return
+    const controller = new PreviewController(async refused => {
+      const { default: mpegts } = await import('mpegts.js')
       const features = mpegts.getFeatureList()
       if (!mpegts.isSupported() || !features.mseLivePlayback ||
           !features.nativeMP4H264Playback) {
-        setState('unsupported')
-        return
+        return null
       }
+      // Another tab may have signed in again.
+      if (refused) await api.renewSession()
+      // Read for each player: the token changes with a new session.
+      const headers = api.previewStreamHeaders()
+      if (headers === null) throw new Error('no session')
       const player = mpegts.createPlayer({
         type: 'flv', isLive: true, hasAudio: false, hasVideo: true,
         url: PREVIEW_STREAM_PATH, withCredentials: true
@@ -55,26 +52,11 @@ export function usePreviewPlayer(
         liveSyncTargetLatency: 1,
         referrerPolicy: 'no-referrer'
       })
-      const onError = () => { if (active) setState('error') }
-      player.on(mpegts.Events.ERROR, onError)
-      player.attachMediaElement(video.current)
-      player.load()
-      void Promise.resolve(player.play()).then(() => {
-        if (active) setState('playing')
-      }).catch(onError)
-      destroy = () => {
-        player.off(mpegts.Events.ERROR, onError)
-        player.pause()
-        player.unload()
-        player.detachMediaElement()
-        player.destroy()
-      }
-    }).catch(() => { if (active) setState('error') })
+      return { player, events: mpegts.Events }
+    }, video.current, setState)
+    controller.start()
 
-    return () => {
-      active = false
-      destroy?.()
-    }
+    return () => controller.stop()
   }, [advertisedState, streamPath, video])
 
   return state

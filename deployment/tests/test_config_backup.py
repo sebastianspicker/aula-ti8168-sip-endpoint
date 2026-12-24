@@ -43,7 +43,7 @@ class ConfigBackupTest(unittest.TestCase):
 
     def test_purge_knows_the_backup_name(self):
         remove = SCRIPT.with_name("remove.sh").read_text()
-        self.assertEqual(remove.count("aula-sipd.conf.before"), 3)
+        self.assertEqual(remove.count("aula-sipd.conf.before"), 4)
 
     def test_first_use_tls_inputs_use_strict_check(self):
         text = SCRIPT.read_text()

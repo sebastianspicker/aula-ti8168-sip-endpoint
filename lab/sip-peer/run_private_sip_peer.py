@@ -10,36 +10,42 @@ import os
 import sys
 import time
 from pathlib import Path
+from typing import Protocol
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 sys.path.insert(0, str(SCRIPT_DIR))
 
+from private_sip_peer import PeerEvidence
 from qemu_profile import QEMU_AULA_ADDRESS, PrivateSipPeer
 
 MAX_TIMEOUT_SECONDS = 65 * 60
 
 
-def _bidirectional_media_complete(peer: PrivateSipPeer) -> bool:
+class HasEvidence(Protocol):
+    evidence: PeerEvidence
+
+
+def _bidirectional_media_complete(peer: HasEvidence) -> bool:
     evidence = peer.evidence
     counts = (
         evidence.outbound_video_packets,
         evidence.outbound_audio_packets,
         evidence.outbound_video_rtcp_packets,
         evidence.outbound_audio_rtcp_packets,
-        evidence.inbound_video_packets,
-        evidence.inbound_audio_packets,
+        evidence.peer_video_packets_sent,
+        evidence.peer_audio_packets_sent,
     )
     return all(count > 0 for count in counts)
 
 
-def complete(peer: PrivateSipPeer, require_bidirectional: bool,
+def complete(peer: HasEvidence, require_bidirectional: bool,
              withhold_first_invite_final: bool = False,
              peer_initiated_hangup: bool = False,
              signaling_only: bool = False) -> bool:
     evidence = peer.evidence
     dialog_complete = evidence.invite_seen and evidence.ack_seen and (
         evidence.peer_bye_200_seen == 1 if peer_initiated_hangup else evidence.bye_seen
-    )
+    ) and evidence.rejected_media_packets == 0
     if withhold_first_invite_final:
         dialog_complete = (
             dialog_complete and evidence.withheld_final_invites == 1
@@ -49,7 +55,7 @@ def complete(peer: PrivateSipPeer, require_bidirectional: bool,
     if not require_bidirectional:
         media_counts = (
             evidence.outbound_video_packets, evidence.outbound_audio_packets,
-            evidence.inbound_video_packets, evidence.inbound_audio_packets,
+            evidence.peer_video_packets_sent, evidence.peer_audio_packets_sent,
         )
         return dialog_complete and (not signaling_only or all(count == 0 for count in media_counts))
     return dialog_complete and _bidirectional_media_complete(peer)

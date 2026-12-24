@@ -23,6 +23,7 @@ int aula_rx_shim_account_sequence(aula_rx_source_entry *entry,
   }
   delta = (int32_t)(int16_t)(sequence_number - entry->highest_sequence);
   if (delta > 0) {
+    entry->has_restart_sequence = 0;
     if (sequence_number < entry->highest_sequence) entry->sequence_cycles++;
     entry->highest_sequence = sequence_number;
     entry->highest_sequence_extended = (entry->sequence_cycles << 16) | sequence_number;
@@ -36,6 +37,18 @@ int aula_rx_shim_account_sequence(aula_rx_source_entry *entry,
   } else {
     uint32_t distance = (uint32_t)(-delta);
     if (distance >= 64U) {
+      if (entry->has_restart_sequence != 0 &&
+          sequence_number == entry->restart_sequence) {
+        /* RFC 3550 A.1: two packets in a row mean the sender started over. */
+        entry->has_restart_sequence = 0;
+        entry->has_sequence = 0;
+        entry->sequence_cycles = 0U;
+        entry->previous_expected = 0U;
+        entry->previous_received = 0U;
+        return aula_rx_shim_account_sequence(entry, sequence_number);
+      }
+      entry->has_restart_sequence = 1;
+      entry->restart_sequence = (uint16_t)(sequence_number + 1U);
       entry->stats.rtp.reordered++;
       return 0;
     }
@@ -112,31 +125,6 @@ aula_status aula_rx_shim_get_receiver_report_metrics_internal(
 aula_status aula_rx_shim_commit_receiver_report_internal(
     aula_rx_shim *shim, uint32_t media_id, uint32_t report_block_ssrc);
 
-aula_status aula_rx_shim_build_receiver_report(aula_rx_shim *shim,
-                                                 uint32_t local_ssrc,
-                                                 aula_mutable_bytes *output) {
-  uint32_t index;
-  aula_rtcp_report_metrics metrics;
-  if (shim == NULL || output == NULL || output->data == NULL || shim->started == 0) {
-    return AULA_STATUS_INVALID_ARGUMENT;
-  }
-  if (shim->local_ssrc != 0U && local_ssrc != shim->local_ssrc) return AULA_STATUS_PERMISSION_DENIED;
-  for (index = 0U; index < shim->maximum_ssrcs; index++) {
-    if (shim->entries[index].active != 0) {
-      aula_status status = aula_rx_shim_get_receiver_report_metrics_internal(
-          shim, shim->entries[index].media_id, shim->entries[index].stats.ssrc,
-          local_ssrc, &metrics);
-      if (status != AULA_STATUS_OK) return status;
-      {
-        status = aula_rtcp_build_receiver_report(&metrics, output);
-        if (status != AULA_STATUS_OK) return status;
-      }
-      return aula_rx_shim_commit_receiver_report_internal(
-          shim, shim->entries[index].media_id, shim->entries[index].stats.ssrc);
-    }
-  }
-  return AULA_STATUS_AGAIN;
-}
 aula_status aula_rx_shim_get_receiver_report_metrics_internal(
     aula_rx_shim *shim, uint32_t media_id, uint32_t report_block_ssrc,
     uint32_t local_ssrc, aula_rtcp_report_metrics *out_metrics) {
@@ -150,14 +138,6 @@ aula_status aula_rx_shim_get_receiver_report_metrics_internal(
   if (aula_platform_monotonic_now(&now_ns) != AULA_STATUS_OK) return AULA_STATUS_IO_ERROR;
   aula_rx_shim_report_metrics(entry, local_ssrc, now_ns, out_metrics);
   return AULA_STATUS_OK;
-}
-
-aula_status aula_rx_shim_get_receiver_report_metrics(aula_rx_shim *shim,
-                                                        uint32_t report_block_ssrc,
-                                                        uint32_t local_ssrc,
-                                                        aula_rtcp_report_metrics *out_metrics) {
-  return aula_rx_shim_get_receiver_report_metrics_internal(shim, 0U, report_block_ssrc,
-                                                             local_ssrc, out_metrics);
 }
 
 aula_status aula_rx_shim_get_receiver_report_metrics_for_media(
@@ -176,13 +156,7 @@ aula_status aula_rx_shim_commit_receiver_report_internal(aula_rx_shim *shim,
   entry = aula_rx_shim_find_entry(shim, media_id, report_block_ssrc);
   if (entry == NULL || entry->stats.remote_bye_received != 0) return AULA_STATUS_AGAIN;
   aula_rx_shim_commit_report_interval(entry);
-  (void)aula_platform_monotonic_now(&shim->last_report_ns);
   return AULA_STATUS_OK;
-}
-
-aula_status aula_rx_shim_commit_receiver_report(aula_rx_shim *shim,
-                                                   uint32_t report_block_ssrc) {
-  return aula_rx_shim_commit_receiver_report_internal(shim, 0U, report_block_ssrc);
 }
 
 aula_status aula_rx_shim_commit_receiver_report_for_media(aula_rx_shim *shim,
@@ -190,29 +164,4 @@ aula_status aula_rx_shim_commit_receiver_report_for_media(aula_rx_shim *shim,
                                                              uint32_t report_block_ssrc) {
   if (media_id == 0U) return AULA_STATUS_INVALID_ARGUMENT;
   return aula_rx_shim_commit_receiver_report_internal(shim, media_id, report_block_ssrc);
-}
-
-aula_status aula_rx_shim_build_report(aula_rx_shim *shim,
-                                        aula_mutable_bytes *output) {
-  uint32_t index;
-  aula_rtcp_report_metrics metrics;
-  aula_status status;
-  uint64_t now_ns = 0U;
-  if (shim == NULL || output == NULL || shim->started == 0) return AULA_STATUS_INVALID_ARGUMENT;
-  if (shim->reporter == NULL || shim->local_ssrc == 0U) return AULA_STATUS_CONFIGURATION_ERROR;
-  for (index = 0U; index < shim->maximum_ssrcs; ++index) {
-    if (shim->entries[index].active == 0) continue;
-    status = aula_rx_shim_get_receiver_report_metrics_internal(
-        shim, shim->entries[index].media_id, shim->entries[index].stats.ssrc,
-        shim->local_ssrc, &metrics);
-    if (status != AULA_STATUS_OK) return status;
-    status = aula_rtcp_reporter_build_receiver_report(shim->reporter, &metrics, output);
-    if (status == AULA_STATUS_OK && aula_platform_monotonic_now(&now_ns) == AULA_STATUS_OK) {
-      shim->last_report_ns = now_ns;
-      (void)aula_rx_shim_commit_receiver_report_internal(
-          shim, shim->entries[index].media_id, shim->entries[index].stats.ssrc);
-    }
-    return status;
-  }
-  return AULA_STATUS_AGAIN;
 }

@@ -422,6 +422,7 @@ static void test_settings_rejects_bad_payloads(void) {
 }
 
 static void test_json_subset_limits(void) {
+  aula_control_settings_request settings;
   uint8_t digit = 0U;
   /* Trailing garbage, a missing brace, a missing colon, a trailing comma and
    * raw control or high bytes are all malformed. */
@@ -437,6 +438,12 @@ static void test_json_subset_limits(void) {
                     &digit), AULA_STATUS_INVALID_DATA);
   AULA_CHECK_STATUS(aula_control_decode_dtmf(text_bytes("{\"tone\":\"\xc3\xa9\"}"),
                     &digit), AULA_STATUS_INVALID_DATA);
+  /* Nothing may follow the closing brace, not even further members. */
+  AULA_CHECK_STATUS(aula_control_decode_dtmf(text_bytes("{}\"tone\":\"5\"}"),
+                    &digit), AULA_STATUS_INVALID_DATA);
+  AULA_CHECK_STATUS(aula_control_decode_settings(text_bytes(
+      "{\"profile\":\"zoom_direct\",\"media\":\"managed\"},\"revision\":1,"
+      "\"tls\":\"required\"}"), &settings), AULA_STATUS_INVALID_DATA);
   /* Whitespace between tokens is tolerated. */
   AULA_CHECK_STATUS(aula_control_decode_dtmf(
       text_bytes(" {\n\t\"tone\" : \"5\" } \n"), &digit), AULA_STATUS_OK);

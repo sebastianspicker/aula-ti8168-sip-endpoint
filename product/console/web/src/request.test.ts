@@ -47,6 +47,18 @@ describe('requestJson', () => {
       await expect(requestJson('/x', {}, false)).rejects.toMatchObject({ code: 'BACKEND_PROTOCOL', status: 502 })
   })
 
+  it('reports a non-JSON error page with its HTTP status', async () => {
+    const page = (status: number) => new Response('<html>error</html>', { status, headers: { 'content-type': 'text/html' } })
+    for (const [status, message] of [[429, /wait a moment/], [503, /wait a moment/], [502, /isn't responding/],
+      [504, /isn't responding/], [413, /too large/], [500, /rejected/]] as const) {
+      const fetch = stubFetch(page(status))
+      await expect(requestJson('/x', {}, true)).rejects.toMatchObject({
+        code: `HTTP_${status}`, status, message: expect.stringMatching(message)
+      })
+      expect(fetch).toHaveBeenCalledTimes(1)
+    }
+  })
+
   it('retries a retryable request once after a network failure', async () => {
     const fetch = stubFetch(new TypeError('offline'), reply(200, { revision: 1, ok: true, data: 'ok' }))
     await expect(requestJson('/x', {}, true)).resolves.toMatchObject({ data: 'ok' })

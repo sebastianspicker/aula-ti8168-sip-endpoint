@@ -6,7 +6,6 @@
 #include "gateway_internal.h"
 
 #include <arpa/inet.h>
-#include <ctype.h>
 #include <errno.h>
 #include <openssl/crypto.h>
 #include <poll.h>
@@ -422,25 +421,4 @@ cleanup:
   OPENSSL_cleanse(request, sizeof(request));
   OPENSSL_cleanse(reply, sizeof(reply));
   return result;
-}
-
-void aula_gateway_redact(char *destination, size_t capacity, const char *source) {
-  const char *sensitive[] = {"password", "token", "cookie", "authorization", "secret", "sip:"};
-  size_t index, offset, match;
-  if (destination == NULL || capacity == 0U) return;
-  if (source == NULL) {
-    destination[0] = '\0';
-    return;
-  }
-  for (index = 0U; index < sizeof(sensitive) / sizeof(sensitive[0]); ++index) {
-    for (offset = 0U; source[offset] != '\0'; ++offset) {
-      for (match = 0U; sensitive[index][match] != '\0' && source[offset + match] != '\0' &&
-           tolower((unsigned char)source[offset + match]) == sensitive[index][match]; ++match) {}
-      if (sensitive[index][match] == '\0') {
-        (void)snprintf(destination, capacity, "[redacted]");
-        return;
-      }
-    }
-  }
-  (void)snprintf(destination, capacity, "%.*s", (int)(capacity - 1U), source);
 }

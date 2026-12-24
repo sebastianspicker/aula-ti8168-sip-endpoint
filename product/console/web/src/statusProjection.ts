@@ -68,8 +68,12 @@ export function projectMedia(status: JsonRecord): JsonRecord {
     video_renderer: renderingState(renderer?.video, video),
     audio_direction: established ? directionLabel(audio?.direction) : 'No established call',
     video_direction: established ? directionLabel(video?.direction) : 'No established call',
-    hdmi: 'not reported', aec: readText(record(status.aec), 'delay_state') ?? undefined
+    aec: readText(record(status.aec), 'delay_state') ?? undefined
   }
+}
+
+export function registrationLabel(status: JsonRecord | null | undefined): string {
+  return readText(record(status?.sip), 'registration') ?? 'Not reported'
 }
 
 export function previewLabel(preview: JsonRecord | null): string {

@@ -1,5 +1,5 @@
 /* Bounded, redacted per-request log: one line per request handled by
- * aula_gateway_handle. Lines carry only the method, the route path, the
+ * aula_gateway_handle and per preview start or refusal. Lines carry only the method, the route path, the
  * status, the error code, the nginx-supplied client address and the
  * duration: never bodies, cookies, CSRF tokens, idempotency keys, usernames,
  * query strings or diagnostics export identifiers. Three fixed budgets per
@@ -136,6 +136,12 @@ void gateway_log_request(aula_gateway *gateway, const aula_gateway_request *requ
                  method, route, handled ? response->status : 500U, code, client,
                  (unsigned long long)elapsed_milliseconds);
   emit(gateway, line);
+}
+
+void aula_gateway_log_response(aula_gateway *gateway, const aula_gateway_request *request,
+                               const aula_gateway_response *response,
+                               uint64_t elapsed_milliseconds) {
+  gateway_log_request(gateway, request, response, 1, elapsed_milliseconds);
 }
 
 void gateway_log_notice_locked(aula_gateway *gateway, uint64_t now, const char *text) {

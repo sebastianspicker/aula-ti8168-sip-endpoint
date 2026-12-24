@@ -52,7 +52,8 @@ def build_pjsip(run: Any, args: Any, tools: dict[str, Path]) -> list[str]:
     # The owned adapter uses strict POSIX/C99 visibility. pj_bzero must use
     # standard memset rather than the legacy bzero declaration hidden by it.
     site = source / "pjlib/include/pj/config_site.h"
-    site.write_text("#ifdef PJ_HAS_BZERO\n#undef PJ_HAS_BZERO\n#endif\n#define PJ_HAS_BZERO 0\n", encoding="ascii")
+    with site.open("a", encoding="ascii") as stream:  # after the options of the prepare script
+        stream.write("#ifdef PJ_HAS_BZERO\n#undef PJ_HAS_BZERO\n#endif\n#define PJ_HAS_BZERO 0\n")
     run.report["pjsip"]["config_site_sha256"] = sha256(site)
     # Upstream configure probes a C++ compiler even though the reviewed patch
     # excludes the unused C++ object from these signaling-only archives.

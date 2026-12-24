@@ -43,8 +43,11 @@ translation units that use only the public `gateway.h`/`fastcgi_*.h` interfaces.
 | `gateway_control.c` | The LSZ1 wire transport to `aula-sipd` |
 | `gateway_log.c` | Bounded, redacted per-request log (see "Request log" below) |
 
-Request handling uses a state mutex and separate serialized read and mutation
-control lanes. At most one read and one mutation exchange may run concurrently.
+Request handling uses a state mutex and separate serialized control lanes: one
+for reads from the daemon, one for reads from the device companion and one for
+mutations. At most one exchange runs in each.
+A read that finds its lane busy waits for at most one control timeout and is
+then answered `503 BACKEND_UNAVAILABLE` (`DEVICE_UNAVAILABLE` on device routes).
 Bounded transactions retain copied requests and principals across I/O, then
 recheck session lifetime, token grace, CSRF, account permissions, and
 idempotency before dispatch. Monotonic elapsed time advances request timestamps
@@ -116,7 +119,8 @@ Passwords use PBKDF2-HMAC-SHA256 with exactly 600000 iterations, a 16-byte salt,
 and a 32-byte output. Login and bootstrap spend that work only after
 application-side source, global, and account token budgets (checked in that
 order, so a refused source never allocates an account bucket) admit the request;
-429 responses carry `Retry-After`. The account and source tables hold 16 buckets
+429 responses carry `Retry-After`. While another password is being checked, the
+answer is 429 as well, and that costs no budget. The account and source tables hold 16 buckets
 each; when full, only a fully refilled bucket (no penalty), the one refilled
 longest ago, is evicted, and if every bucket is still penalised the attempt is
 refused with the same 429, so cycling keys cannot reset a budget. The FastCGI
@@ -124,11 +128,11 @@ adapter accepts the source only from nginx's `AULA_CLIENT_ID` parameter, not
 client JSON or forwarding headers.
 
 Credential failures perform the same PBKDF2 work for configured and absent
-accounts. Login snapshots credentials and their revision under the state mutex,
-reserves the single hashing slot, then performs PBKDF2 outside that mutex. An
-occupied slot returns the existing rate-limit response. After hashing, account
-and credential revision revalidation prevents a changed account from receiving a
-session; secret buffers are cleansed on all completion paths.
+accounts. Login copies the account under the state mutex, reserves the single
+hashing slot, then performs PBKDF2 outside that mutex. After hashing, the name,
+role, salt and hash of the account are compared again, so an account that was
+changed or deleted meanwhile gets no session; changes to other accounts do not
+matter. Secret buffers are cleansed on all completion paths.
 
 Settings mutations accept revision, profile, and media. Legacy TLS fields remain
 accepted but their claim is ignored; updated clients omit the field. The daemon
@@ -172,8 +176,9 @@ local proxy registration are not provider-issued credential, public Zoom, SRTP,
 or hardware acceptance.
 
 The fixed 0600 `gateway.conf` policy is strict JSON and requires
-`allowed_origin`, `control_socket_path`, `account_store_path`, and
-`expected_sipd_uid`; it is parsed from a verified descriptor without argv or
+`allowed_origin`, `control_socket_path`, `account_store_path`,
+`expected_sipd_uid`, `preview_enabled`, `preview_rtsp_ipv4`, and
+`preview_rtsp_port`; it is parsed from a verified descriptor without argv or
 environment secrets. `allowed_origin` is either `device` or one exact HTTPS
 origin; missing or malformed server address/port metadata is rejected only for
 the `device` policy. An optional `control_timeout_milliseconds` may reduce the
@@ -252,7 +257,8 @@ time (`aula_gateway_request.now`) comes from a monotonic clock
 (`aula_gateway_clock_seconds`), so session expiry, login budgets and preview
 leases are not disturbed when the device's wall clock is set or steps backwards.
 nginx also limits each source address to 16 concurrent connections and closes
-clients that send headers slower than 5 seconds.
+clients that send headers slower than 5 seconds. Connections that have sent no
+request header yet are not counted against that limit.
 
 ## Request log
 
@@ -266,10 +272,9 @@ aula-gateway: request method=POST route=/zoom/api/v1/auth/login status=401 code=
 Lines never contain request bodies, cookies, CSRF tokens, idempotency keys,
 usernames, query strings, or diagnostics export identifiers, and
 request-supplied text is reduced to a fixed character set so it cannot split or
-forge a line. `client` is the nginx-supplied address, present only on the login
-and bootstrap routes. Requests the FastCGI adapter rejects before the gateway
-sees them (oversized or malformed requests) and the preview stream are not
-logged here.
+forge a line. `client` is the nginx-supplied address. Requests the FastCGI adapter rejects before the gateway
+sees them (oversized or malformed requests) are not logged here. A preview
+request writes its line when the stream starts or is refused.
 
 Volume is bounded per minute by three budgets: 30 lines for refused or failed
 requests, 12 lines (about one polling console tab) for successful reads, and 120

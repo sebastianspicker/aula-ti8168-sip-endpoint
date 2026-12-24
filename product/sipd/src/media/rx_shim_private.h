@@ -3,7 +3,6 @@
 
 #include "aula_sipd/rx_shim.h"
 
-#define AULA_RX_SHIM_FEEDBACK_MINIMUM_INTERVAL_MS 250U
 
 typedef struct aula_rx_source_entry {
   aula_rx_ssrc_stats stats;
@@ -26,6 +25,8 @@ typedef struct aula_rx_source_entry {
   uint64_t last_sender_report_received_ns;
   int active;
   int has_sequence;
+  int has_restart_sequence;
+  uint16_t restart_sequence;
   int has_transit;
 } aula_rx_source_entry;
 
@@ -39,8 +40,6 @@ struct aula_rx_shim {
   uint32_t local_ssrc;
   uint32_t report_interval_ms;
   aula_rtcp_reporter *reporter;
-  uint64_t last_report_ns;
-  uint64_t last_bye_ns;
   int bye_sent;
   aula_rx_source_entry *entries;
 };
@@ -64,6 +63,8 @@ aula_status aula_rx_shim_commit_receiver_report_internal(
 void aula_rx_shim_reject_entry(aula_rx_shim *shim, uint32_t media_id,
                                 uint32_t ssrc);
 
+void aula_rx_shim_forget_source_internal(aula_rx_shim *shim, uint32_t media_id,
+                                          uint32_t ssrc);
 aula_status aula_rx_shim_accept_rtcp_source_internal(
     aula_rx_shim *shim, uint32_t media_id, const aula_rtp_source *source,
     aula_bytes packet, aula_rtcp_compound_summary *summary);

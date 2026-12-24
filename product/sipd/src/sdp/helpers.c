@@ -1,3 +1,4 @@
+#include "aula_sipd/log.h"
 #include "sdp_internal.h"
 
 #include <ctype.h>
@@ -88,6 +89,12 @@ int aula_sdp_split_words(char *text, char **words, size_t maximum,
   }
   *out_count = count;
   return 1;
+}
+
+const char *aula_sdp_media_address(const aula_sdp_session *session,
+                                    const aula_sdp_stored_media *media) {
+  return media->connection_address[0] != '\0' ? media->connection_address :
+                                                 session->connection_address;
 }
 
 int aula_sdp_valid_text(const char *text) {
@@ -281,17 +288,51 @@ static aula_status aula_sdp_parse_media_payloads(
   return AULA_STATUS_OK;
 }
 
+static aula_status aula_sdp_add_section(aula_sdp_session *session,
+    aula_sdp_section_kind kind, char *const words[]) {
+  aula_sdp_section *section;
+  if (session->section_count >= AULA_SDP_MAX_SECTIONS)
+    return AULA_STATUS_LIMIT_EXCEEDED;
+  section = &session->sections[session->section_count];
+  section->kind = kind;
+  if (kind == AULA_SDP_SECTION_REFUSED) {
+    int name = snprintf(section->name, sizeof(section->name), "%s", words[0]);
+    int protocol = snprintf(section->protocol, sizeof(section->protocol), "%s",
+                            words[2]);
+    int format = snprintf(section->format, sizeof(section->format), "%s",
+                          words[3]);
+    if (name < 0 || (size_t)name >= sizeof(section->name) || protocol < 0 ||
+        (size_t)protocol >= sizeof(section->protocol) || format < 0 ||
+        (size_t)format >= sizeof(section->format))
+      return AULA_STATUS_INVALID_DATA;
+  }
+  ++session->section_count;
+  return AULA_STATUS_OK;
+}
+
 aula_status aula_sdp_parse_media(aula_sdp_session *session, char *value,
+                                   int refuse_others,
                                    aula_sdp_stored_media **out_current) {
-  char *words[20];
+  char *words[64];
   size_t count;
   uint16_t port;
   aula_sdp_stored_media *media;
-  if (!aula_sdp_split_words(value, words, 20U, &count) || count < 4U ||
-      !aula_sdp_parse_u16(words[1], &port) || port == 0U || (port & 1U) != 0U) {
+  if (!aula_sdp_split_words(value, words, 64U, &count) || count < 4U ||
+      !aula_sdp_parse_u16(words[1], &port)) {
     return AULA_STATUS_INVALID_DATA;
   }
   media = aula_sdp_media_for_name(session, words[0]);
+  if (refuse_others && (media == NULL || media->present)) {
+    *out_current = NULL;
+    return aula_sdp_add_section(session, AULA_SDP_SECTION_REFUSED, words);
+  }
+  if (refuse_others && media == &session->video && port == 0U) {
+    session->video_off = 1;
+    *out_current = NULL;
+    return aula_sdp_add_section(session, AULA_SDP_SECTION_REFUSED, words);
+  }
+  if (count > 20U || port == 0U || (port & 1U) != 0U)
+    return AULA_STATUS_INVALID_DATA;
   if (media == NULL) return AULA_STATUS_UNSUPPORTED;
   if (aula_sdp_initialize_media(media, aula_sdp_ascii_equal(words[0], "video"), port) !=
       AULA_STATUS_OK) return AULA_STATUS_INVALID_DATA;
@@ -303,6 +344,12 @@ aula_status aula_sdp_parse_media(aula_sdp_session *session, char *value,
   }
   if (aula_sdp_parse_media_payloads(media, words, count) != AULA_STATUS_OK)
     return AULA_STATUS_INVALID_DATA;
+  if (refuse_others) {
+    aula_status status = aula_sdp_add_section(session,
+        media->is_video ? AULA_SDP_SECTION_VIDEO : AULA_SDP_SECTION_AUDIO, words);
+    if (status != AULA_STATUS_OK) return status;
+  }
+  if (media == &session->video) session->video_off = 0;
   *out_current = media;
   return AULA_STATUS_OK;
 }
@@ -354,19 +401,21 @@ static aula_status aula_sdp_add_rtpmap_codec(aula_sdp_stored_media *media,
                    existing->channels == (uint8_t)channels ? AULA_STATUS_OK :
                                                             AULA_STATUS_INVALID_DATA;
   }
+  /* A peer may list more H.264 formats than are kept; the first ones do. */
+  if (media->is_video && media->value.codec_count >= AULA_SDP_MAX_CODECS)
+    return AULA_STATUS_OK;
   return aula_sdp_add_codec(media, kind, payload_type, rate, (uint8_t)channels);
 }
 
 static void aula_sdp_log_rtpmap_failure(aula_status status,
     const aula_sdp_stored_media *media, uint8_t payload, uint32_t rate,
     uint16_t channels, int kind, int trailing_space, int duplicate) {
-  (void)fprintf(stderr,
-      "aula-sipd: sdp-stage=rtpmap code=%d payload=%u rate=%lu channels=%u codec=%d declared=%d trailing_space=%d duplicate=%d codec_count=%u\n",
+  aula_log_diagnostic(AULA_LOG_WARNING,
+      "sdp-stage=rtpmap code=%d payload=%u rate=%lu channels=%u codec=%d declared=%d trailing_space=%d duplicate=%d codec_count=%u",
       (int)status, (unsigned)payload, (unsigned long)rate, (unsigned)channels,
       kind, media != NULL && media->declared_payload_types[payload] != 0U,
       trailing_space, duplicate, media == NULL ? 0U :
           (unsigned)media->value.codec_count);
-  (void)fflush(stderr);
 }
 
 static void aula_sdp_apply_pending_fmtp(aula_sdp_stored_media *media,
@@ -444,7 +493,7 @@ aula_status aula_sdp_parse_fmtp(aula_sdp_stored_media *media,
     /* nosemgrep */ /* Flawfinder: ignore - length bounded */
     (void)memcpy(media->fmtp[codec - media->codecs], space, strlen(space) + 1U);
   } else if (media->mapped_payload_types[payload_type] == 0U &&
-             media->pending_fmtp_count < AULA_SDP_MAX_CODECS) {
+             media->pending_fmtp_count < AULA_SDP_MAX_PENDING_FMTP) {
     /* a=fmtp may precede its a=rtpmap; attached when the rtpmap arrives. */
     media->pending_fmtp_pt[media->pending_fmtp_count] = payload_type;
     /* nosemgrep */ /* Flawfinder: ignore - length bounded */
@@ -495,7 +544,9 @@ int aula_sdp_h264_fmtp_is_compatible(const char *fmtp) {
   (void)memcpy(copy, fmtp, strlen(fmtp) + 1U);
   field = strtok(copy, ";");
   while (field != NULL) {
-    if (!aula_sdp_h264_fmtp_field_is_valid(field, &has_profile, &has_packetization)) return 0;
+    /* A trailing separator leaves an empty or blank field. */
+    if (field[strspn(field, " ")] != '\0' &&
+        !aula_sdp_h264_fmtp_field_is_valid(field, &has_profile, &has_packetization)) return 0;
     field = strtok(NULL, ";");
   }
   return has_profile && has_packetization;

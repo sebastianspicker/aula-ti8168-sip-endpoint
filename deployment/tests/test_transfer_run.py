@@ -43,6 +43,18 @@ class TransferRunTest(unittest.TestCase):
             self.assertEqual(self.run_setup(base).returncode, 0)
             self.assertEqual(mode(base), 0o750)
 
+    def test_full_target_is_refused_before_anything_is_unpacked(self):
+        script = SCRIPT.read_text()
+        line = next(l for l in script.splitlines() if l.startswith("free_kb="))
+        self.assertLess(script.index(line), script.index("tar -xof -"))
+        command = line.replace("\\$", "$").replace('\\"', '"').replace("/var/lib/cbox", "/")
+        for needed, code in (("1", 0), ("99999999999", 1)):
+            with self.subTest(needed=needed):
+                result = subprocess.run(["sh", "-c", command.replace("$needed_kb", needed)],
+                                        capture_output=True, text=True, timeout=60, check=False)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual("nothing was transferred" in result.stderr, code == 1)
+
     def test_extract_does_not_carry_sender_owner(self):
         self.assertTrue(re.search(r"tar -xof - -C", SCRIPT.read_text()))
 

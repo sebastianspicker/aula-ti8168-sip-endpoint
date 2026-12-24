@@ -33,6 +33,8 @@ def write_all(descriptor, contents):
 
 class Dependencies:
     def __init__(self, root: Path):
+        # A group-writable umask would create work folders that validate_work_paths rejects.
+        os.umask(0o022)
         self.root = root.resolve()
         root = self.root
         self.web = root / "product/console/web"
@@ -63,6 +65,8 @@ class Dependencies:
     @staticmethod
     def replace_generated_file(path, contents):
         temporary = path.parent / f".{path.name}.pending"
+        # A killed run can leave this behind; the caller holds the exclusive lock.
+        temporary.unlink(missing_ok=True)
         descriptor = os.open(temporary,
                              os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         try:

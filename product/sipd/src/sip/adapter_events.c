@@ -70,11 +70,22 @@ static aula_status copy_update(aula_sip_dialog *dialog,
   return AULA_STATUS_OK;
 }
 
+int aula_sip_realm_is_safe(const char *realm) {
+  size_t length = 0U;
+  if (realm == NULL || realm[0] == '\0') return 0;
+  for (; realm[length] != '\0'; ++length) {
+    unsigned char character = (unsigned char)realm[length];
+    if (length + 1U >= AULA_SIP_MAX_DIGEST_FIELD_BYTES || character < 0x20U ||
+        character >= 0x7fU || character == '"' || character == '\\')
+      return 0;
+  }
+  return 1;
+}
+
 static int challenge_fields_valid(
     const aula_sip_digest_challenge *challenge) {
   return challenge != NULL &&
-         aula_sip_text_is_safe(challenge->realm,
-                                AULA_SIP_MAX_DIGEST_FIELD_BYTES) &&
+         aula_sip_realm_is_safe(challenge->realm) &&
          aula_sip_text_is_safe(challenge->nonce,
                                 AULA_SIP_MAX_DIGEST_FIELD_BYTES) &&
          aula_sip_text_is_safe(challenge->algorithm,

@@ -8,6 +8,7 @@
 #include <fcgiapp.h>
 #include <errno.h>
 #include <openssl/crypto.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -35,8 +36,11 @@ static unsigned int status_reason(unsigned int status) {
 
 static int body_from_request(FCGX_Request *request, char body[1025]) {
   const char *length_text = FCGX_GetParam("CONTENT_LENGTH", request->envp);
+  /* The preview takes no body, so none is waited for before authorization. */
+  const size_t maximum = aula_fastcgi_is_preview_path(
+      FCGX_GetParam("DOCUMENT_URI", request->envp)) ? 0U : 1024U;
   size_t length;
-  if (!aula_gateway_parse_content_length(length_text, 1024U, &length)) return 0;
+  if (!aula_gateway_parse_content_length(length_text, maximum, &length)) return 0;
   if (length != 0U && FCGX_GetStr(body, (int)length, request->in) != (int)length) return 0;
   body[length] = '\0';
   return 1;
@@ -108,6 +112,12 @@ cleanup:
   OPENSSL_cleanse(body, sizeof(body));
 }
 
+/* Descriptor or memory shortage passes; other workers free both again. */
+static int accept_shortage(int error) {
+  return error == EMFILE || error == ENFILE || error == ENOBUFS ||
+      error == ENOMEM;
+}
+
 static void *worker_main(void *context) {
   aula_fastcgi_server *server = (aula_fastcgi_server *)context;
   FCGX_Request request;
@@ -120,12 +130,25 @@ static void *worker_main(void *context) {
       FCGX_Finish_r(&request);
       continue;
     }
-    if (errno == EINTR) continue;
+    if (errno == EINTR || errno == ECONNABORTED) continue;
+    if (accept_shortage(errno)) {
+      const struct timespec pause = {0, 100000000L};
+      (void)nanosleep(&pause, NULL);
+      continue;
+    }
     (void)fprintf(stderr,
                   "gateway runtime: FastCGI accept failed: result=%d errno=%d\n",
                   accept_result, errno);
-    return context;
+    /* Returning would leave the other workers running and hide the loss. */
+    _exit(72);
   }
+}
+
+/* libfcgi turns SIGTERM into a flag that waiting workers never see. Account
+ * writes are atomic, so the default action is safe. */
+static int initialize_fastcgi(void) {
+  return FCGX_Init() == 0 && signal(SIGTERM, SIG_DFL) != SIG_ERR &&
+      signal(SIGINT, SIG_DFL) != SIG_ERR;
 }
 
 static int start_workers(aula_fastcgi_server *server) {
@@ -171,7 +194,7 @@ int main(int argc, char **argv) {
     (void)fputs("gateway startup: account-store validation failed\n", stderr);
     return 78;
   }
-  if (FCGX_Init() != 0) {
+  if (!initialize_fastcgi()) {
     (void)fputs("gateway startup: FastCGI initialization failed\n", stderr);
     return 70;
   }

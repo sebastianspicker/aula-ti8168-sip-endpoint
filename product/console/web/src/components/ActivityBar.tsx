@@ -21,8 +21,8 @@ export function ActivityBar({ role, onRoom, onConnection }: { role: Role; onRoom
     finally { setBusy(false) }
   }
   return <aside className="activity-bar" aria-label="Room activities">
-    <div className="activity-heading"><strong>Zoom · {error ? 'State unknown' : state}</strong><div className="inline-actions"><Button onClick={onRoom}>Open Room</Button>{active && role !== 'viewer' && <Button variant="danger" disabled={busy} onClick={() => void hangup()}>Hang up</Button>}</div></div>
+    <div className="activity-bar__states"><section className="room-activity" aria-label="Zoom activity"><div className="activity-heading"><h2>Zoom</h2><span>{error ? 'State unknown' : state}</span></div></section><DeviceActivities compact /></div>
+    <div className="inline-actions"><Button onClick={onRoom}>Open Room</Button>{active && role !== 'viewer' && <Button variant="danger" disabled={busy} onClick={() => void hangup()}>Hang up</Button>}</div>
     <ErrorNotice error={failure} />
-    <div className="activity-bar__device"><DeviceActivities compact /></div>
   </aside>
 }

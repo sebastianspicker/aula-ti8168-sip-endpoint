@@ -4,6 +4,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* A longer queue than this drains 5% faster than it fills, so that one stall
+ * does not delay the rest of the call. Strict spacing keeps its interval. */
+#define AULA_RTP_QUEUE_STANDING_PACKETS 3U
+
 typedef struct aula_rtp_queue_entry {
   aula_rtp_packet packet;
   uint8_t *payload;
@@ -200,10 +204,15 @@ aula_status aula_rtp_send_queue_dequeue_bounded(aula_rtp_send_queue *queue,
   aula_rtp_queue_entry *entry;
   uint64_t credit;
   uint64_t earliest;
+  uint64_t interval;
   if (queue == NULL || out_packet == NULL || max_burst == 0U || max_burst > 8U)
     return AULA_STATUS_INVALID_ARGUMENT;
   if (queue->head == NULL) return AULA_STATUS_AGAIN;
   if (now_ns < queue->stats.next_send_ns) return AULA_STATUS_AGAIN;
+  interval = queue->config.packet_interval_ns;
+  if (max_burst > 1U &&
+      queue->stats.queued_packets > AULA_RTP_QUEUE_STANDING_PACKETS)
+    interval -= interval / 20U;
   entry = queue->head;
   queue->head = entry->next;
   if (queue->head == NULL) queue->tail = NULL;
@@ -218,18 +227,13 @@ aula_status aula_rtp_send_queue_dequeue_bounded(aula_rtp_send_queue *queue,
       UINT64_MAX : queue->config.packet_interval_ns * (max_burst - 1U);
   earliest = now_ns > credit ? now_ns - credit : 0U;
   if (earliest > queue->stats.next_send_ns) queue->stats.next_send_ns = earliest;
-  if (UINT64_MAX - queue->stats.next_send_ns < queue->config.packet_interval_ns) {
+  if (UINT64_MAX - queue->stats.next_send_ns < interval) {
     queue->stats.next_send_ns = UINT64_MAX;
   } else {
-    queue->stats.next_send_ns += queue->config.packet_interval_ns;
+    queue->stats.next_send_ns += interval;
   }
   free(entry);
   return AULA_STATUS_OK;
-}
-
-aula_status aula_rtp_send_queue_dequeue(aula_rtp_send_queue *queue,
-                                          uint64_t now_ns, aula_rtp_packet *out_packet) {
-  return aula_rtp_send_queue_dequeue_bounded(queue, now_ns, 1U, out_packet);
 }
 
 aula_status aula_rtp_send_queue_get_stats(const aula_rtp_send_queue *queue,

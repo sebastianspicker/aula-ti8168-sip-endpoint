@@ -47,6 +47,9 @@ case $host_key_value in ''|*[!A-Za-z0-9+/=]*) die 'host key must be an SSH SHA25
     [ -f "$SCRIPT_DIR/bootstrap-transaction.sh" ] && [ ! -L "$SCRIPT_DIR/bootstrap-transaction.sh" ] ||
     die 'live profile scripts must be executable and the bootstrap helper must be a regular file'
 payload_name=$(basename "$payload")
+# The board holds the payload twice while the installer copies it, plus the reserve the installer asks for.
+needed_kb=$(du -sk "$payload" | awk 'NR == 1 { print $1 * 2 + 2048 }')
+case $needed_kb in ''|*[!0-9]*) die 'cannot determine the payload size' ;; esac
 sh "$SCRIPT_DIR/verify-payload.sh" --payload "$payload" --manifest-sha256 "$manifest_sha" >/dev/null || die 'trusted payload verification failed'
 case $payload_name in ''|*[!A-Za-z0-9._-]*) die 'payload directory basename is unsafe for remote transfer' ;; esac
 
@@ -87,8 +90,9 @@ start_arg=
 [ "$start" = 0 ] || start_arg=' --start'
 remote_legacy_guard='for legacy_path in /opt/ls200-zoom /var/lib/cbox/ls200-zoom /run/ls200-zoom-state /var/run/ls200-zoom-operation.lock; do if [ -e "$legacy_path" ] || [ -L "$legacy_path" ]; then printf "%s\n" "legacy installation is present; follow docs/operator/upgrade-to-aula.md before installing" >&2; exit 1; fi; done'
 remote_install_command="$remote_legacy_guard
+free_kb=\$(df -k /var/lib/cbox | awk 'NR == 2 { print \$4 }'); case \$free_kb in ''|*[!0-9]*) printf '%s\n' 'cannot determine the free space of the target' >&2; exit 1 ;; esac; [ \"\$free_kb\" -ge $needed_kb ] || { printf '%s\n' \"insufficient free space on the target: \$free_kb KiB of $needed_kb KiB; nothing was transferred\" >&2; exit 1; }
 umask 077; base=/var/lib/cbox/aula-ti8168-sip-endpoint; incoming=\$base/.live-incoming-\$\$; if [ ! -e \$base ] && [ ! -L \$base ]; then mkdir \$base && chmod 0755 \$base; fi; mkdir \$incoming && chmod 0700 \$incoming; trap 'rm -rf \"\$incoming\"' EXIT; trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM; tar -xof - -C \$incoming; sh \$incoming/ti8168/install.sh --payload \$incoming/$payload_name --version $version --manifest-sha256 $manifest_sha$start_arg"
-tar -C "$(dirname "$payload")" -cf - "$payload_name" \
+COPYFILE_DISABLE=1 tar -C "$(dirname "$payload")" -cf - "$payload_name" \
     -C "$SCRIPT_DIR/.." ti8168 | \
     ssh -p "$port" -o HostKeyAlgorithms=ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$known" -o GlobalKnownHostsFile=/dev/null \
         "$user@$TARGET" "$remote_install_command"

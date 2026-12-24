@@ -94,6 +94,9 @@ static aula_status consume_message(aula_preview_reader *reader,
   if (message->kind == AULA_RTSP_MESSAGE_RESPONSE) {
     return aula_preview_consume_response(reader, message, out_request);
   }
+  if (message->channel == 0U) ++reader->media_messages;
+  /* Some cameras start sending before they answer PLAY. */
+  if (reader->state == AULA_PREVIEW_READER_PLAY) return AULA_STATUS_AGAIN;
   if (reader->state != AULA_PREVIEW_READER_STREAMING) {
     return AULA_STATUS_STATE_ERROR;
   }
@@ -150,6 +153,10 @@ aula_status aula_preview_reader_drain(aula_preview_reader *reader,
                                         aula_preview_access_unit *out_unit) {
   return aula_preview_reader_push(reader, (aula_bytes){NULL, 0U},
                                    out_request, out_unit);
+}
+
+uint64_t aula_preview_reader_media_messages(const aula_preview_reader *reader) {
+  return reader == NULL ? 0U : reader->media_messages;
 }
 
 aula_status aula_preview_reader_eof(aula_preview_reader *reader) {

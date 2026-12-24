@@ -67,3 +67,24 @@ jobs:
       # fastcgi_preview.c) against the pinned, digest-checked libfcgi.
       - name: Build the FastCGI gateway
         run: make console-fastcgi-host
+
+      - name: Load the nginx profiles
+        run: make console-nginx-check
+
+      # The default build has no SIP driver. This one places real calls to a
+      # scripted peer on loopback.
+      - name: Build and test the daemon with PJSIP
+        run: make sipd-pjsip-test
+
+      - name: Test encrypted media, AAC and echo cancellation
+        run: make sipd-media-test
+
+      # The guest program for the original firmware compiles only on Linux.
+      - name: Check the guest SIP smoke program
+        if: runner.os == 'Linux'
+        shell: bash # with pipefail
+        run: |
+          mkdir -p .work/guest
+          cc -std=c99 -Wall -Wextra -Werror -Wpedantic -Wconversion -Wshadow -Wformat=2 -O2 \
+            lab/qemu/guest/legacy_sip_smoke.c -o .work/guest/legacy-sip-smoke -lrt
+          .work/guest/legacy-sip-smoke --self-test | grep -F AULA_GUEST_SIP_SELF_TEST_PASS

@@ -137,13 +137,22 @@ def _withheld_final_reconnect(
         api=_api, finish_peer=_finish_peer,
     )
 
-def require_confirmations(action: str, environ: dict[str, str] | os._Environ[str]) -> None:
+def require_confirmations(
+    action: str, environ: dict[str, str] | os._Environ[str], *, unresolved: bool = False,
+) -> None:
     if action in MUTATING_ACTIONS and environ.get("LIVE_CONFIRM") != "YES":
         raise CampaignError("mutation requires exact LIVE_CONFIRM=YES")
     if action == "reboot" and environ.get("LIVE_REBOOT_CONFIRM") != "GRACEFUL":
         raise CampaignError("graceful reboot requires exact LIVE_REBOOT_CONFIRM=GRACEFUL")
     if action == "remove" and environ.get("LIVE_PURGE_CONFIRM") != "PURGE":
         raise CampaignError("owned-state purge requires exact LIVE_PURGE_CONFIRM=PURGE")
+    # Removal is the way out of an unresolved state, so it stays possible.
+    if (unresolved and action in MUTATING_ACTIONS - {"remove"}
+            and environ.get("LIVE_RECOVERY_CONFIRM") != "RECONCILED"):
+        raise CampaignError(
+            "an earlier changing phase was interrupted or failed; reconcile the target state, "
+            "then set exact LIVE_RECOVERY_CONFIRM=RECONCILED"
+        )
 
 
 def _normalize_mac(value: str) -> str:
@@ -185,7 +194,7 @@ def _install(session: LiveSession, evidence: PhaseEvidence) -> None:
     _actions.install(
         session, evidence, verified_payload_digest=_verified_payload_digest,
         certificate=_certificate, local_topology=_local_topology, ssh_master=_ssh_master,
-        verify_identity=_verify_identity, tar_transfer=_tar_transfer, ssh=_ssh,
+        verify_identity=_verify_identity, tar_transfer=_tar_transfer, ssh=_ssh, run=_run,
     )
 
 
@@ -221,16 +230,19 @@ def _cpu_percent(previous_ticks: int, previous_time: float, current_ticks: int,
 def _sample(session: LiveSession, known: Path, control: Path) -> dict[str, int]:
     command = (
         "set -eu; pids=$(cat /var/run/aula-ti8168-sip-endpoint/*.pid 2>/dev/null | tr '\\n' ' '); "
-        "[ -n \"$pids\" ] || exit 1; rss=0; fds=0; cpu_ticks=0; for p in $pids; do [ -d /proc/$p ] || exit 1; "
-        "r=$(awk '/VmRSS:/{print int($2/1024); exit}' /proc/$p/status); rss=$((rss+r)); "
-        "f=$(find /proc/$p/fd -mindepth 1 -maxdepth 1 | wc -l); [ $f -gt $fds ] && fds=$f; "
-        "t=$(awk '{print $14+$15}' /proc/$p/stat); cpu_ticks=$((cpu_ticks+t)); done; "
-        "config=$(/bin/zcat /proc/config.gz) || exit 1; "
-        "clk=$(printf '%s\\n' \"$config\" | awk '/^CONFIG_HZ=/ { "
-        "if ($0 !~ /^CONFIG_HZ=[1-9][0-9]*$/) invalid=1; "
-        "else if (seen) invalid=1; else { seen=1; hz=substr($0, 11) } } "
-        "END { if (invalid || seen != 1) exit 1; print hz }') || exit 1; "
-        "case $clk in ''|*[!0-9]*|0) exit 1 ;; esac; "
+        "[ -n \"$pids\" ] || exit 1; services=$pids; for p in $pids; do "
+        "for child in $(grep -l \"^PPid:[[:space:]]*$p\\$\" /proc/[0-9]*/status 2>/dev/null "
+        "| sed 's:/status$::; s:.*/::'); do "
+        "case \" $pids \" in *\" $child \"*) ;; *) pids=\"$pids $child\" ;; esac; done; done; "
+        "rss=0; fds=0; cpu_ticks=0; for p in $pids; do "
+        "[ -d /proc/$p ] || { case \" $services \" in *\" $p \"*) exit 1 ;; *) continue ;; esac; }; "
+        "{ r=$(awk '/VmRSS:/{print int($2/1024); exit}' /proc/$p/status 2>/dev/null) && "
+        "f=$(find /proc/$p/fd -mindepth 1 -maxdepth 1 2>/dev/null | wc -l) && "
+        "t=$(awk '{print $14+$15}' /proc/$p/stat 2>/dev/null); } || "
+        "{ case \" $services \" in *\" $p \"*) exit 1 ;; *) continue ;; esac; }; "
+        "rss=$((rss+r)); [ $f -gt $fds ] && fds=$f; cpu_ticks=$((cpu_ticks+t)); done; "
+        "clk=$(getconf CLK_TCK 2>/dev/null) || clk=100; "
+        "case $clk in ''|*[!0-9]*|0) clk=100 ;; esac; "
         "available_kib=$(awk '$1 == \"MemAvailable:\" { if ($2 !~ /^[0-9]+$/ || available_seen++) invalid=1; "
         "else available=$2 } $1 == \"MemFree:\" { if ($2 !~ /^[0-9]+$/ || free_seen++) invalid=1; else free=$2 } "
         "$1 == \"Buffers:\" { if ($2 !~ /^[0-9]+$/ || buffers_seen++) invalid=1; else buffers=$2 } "
@@ -300,6 +312,7 @@ def _soak(session: LiveSession, evidence: PhaseEvidence, minutes: int) -> None:
     _local_topology(session, contact=True)
     samples: list[dict[str, int]] = []
     cpu_streak = 0
+    established_minutes = 0
     warm: dict[str, int] | None = None
     prior_ticks: int | None = None
     prior_time: float | None = None
@@ -326,6 +339,11 @@ def _soak(session: LiveSession, evidence: PhaseEvidence, minutes: int) -> None:
                     if remaining > 0:
                         time.sleep(remaining)
                     cookie, csrf = _refresh_console_session(session, certificate, cookie, csrf)
+                    status, _ = _api(session, certificate, "GET", "/calls/active", {}, cookie=cookie, csrf=csrf)
+                    if (set(status) != _calls.ACTIVE_CALL_STATUS_KEYS
+                            or status.get("call_state") != "established"):
+                        raise CampaignError("the private call was not established during the soak")
+                    established_minutes += 1
                     _ssh(session, known, control, "/var/lib/cbox/aula-ti8168-sip-endpoint/live-start.sh health", timeout=40.0)
                     sample = _sample(session, known, control)
                     sampled_at = time.monotonic()
@@ -358,11 +376,12 @@ def _soak(session: LiveSession, evidence: PhaseEvidence, minutes: int) -> None:
             password[index] = 0
     evidence.private_observations["samples"] = samples
     evidence.private_observations["peer"] = peer_result
-    evidence.checks.update({"one_minute_sampling": len(samples) == minutes, "active_private_call": True,
+    evidence.checks.update({"one_minute_sampling": len(samples) == minutes, "active_private_call": established_minutes == minutes,
                             "resource_envelope": True, "vendor_health": True})
 
 
 def _smoke(session: LiveSession, evidence: PhaseEvidence) -> None:
+    _actions.check_local_gates(_run)
     manifest_digest = _verified_payload_digest()
     certificate = _private_root(session) / "tls/server.crt"
     if not certificate.is_file() or certificate.is_symlink():
@@ -411,7 +430,6 @@ def _smoke(session: LiveSession, evidence: PhaseEvidence) -> None:
     evidence.private_observations["remote_hangup_peer"] = remote_hangup_result
     evidence.private_observations["post_rollback_peer"] = rollback_result
     evidence.checks.update({"inactive_signaling_only": True, "h264_g711_rtcp": True,
-                            "receive_shim_no_rendering_claim": True,
                             "dtmf_and_local_hangup": 11 in result.get("dtmf_tones", []),
                             "remote_hangup": True,
                             "withheld_final_reconnect": True,
@@ -423,6 +441,8 @@ def _reboot(session: LiveSession, evidence: PhaseEvidence) -> None:
     certificate = _private_root(session) / "tls/server.crt"
     if not certificate.is_file() or certificate.is_symlink():
         raise CampaignError("the exact session certificate is absent")
+    _actions.check_local_gates(_run)
+    _transport._require_certificate_lifetime(certificate, runner=_run)
     _local_topology(session, contact=True)
     old_fingerprints: list[str]
     with tempfile.TemporaryDirectory(prefix="reboot-", dir=_private_root(session)) as temporary:
@@ -516,7 +536,8 @@ def main() -> int:
         session.require_action(args.action)
         require_confirmations(args.action, os.environ)
         locks.enter_context(_session_lock(session))
-        _reconcile_journal(session)
+        unresolved = _reconcile_journal(session)
+        require_confirmations(args.action, os.environ, unresolved=unresolved)
         _record_journal(session, args.action, "started")
         evidence = PhaseEvidence(args.action, time.time_ns())
         _run_action(args.action, session, evidence)

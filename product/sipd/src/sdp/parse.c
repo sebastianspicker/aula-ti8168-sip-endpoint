@@ -1,6 +1,6 @@
+#include "aula_sipd/log.h"
 #include "sdp_internal.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -12,8 +12,9 @@ typedef struct aula_sdp_parse_context {
   int seen_origin;
   int seen_name;
   int seen_time;
-  int seen_connection;
   int has_session_direction;
+  int refuse_others; /* offers: other sections are answered with port 0 */
+  int in_refused;
 } aula_sdp_parse_context;
 
 static aula_status aula_sdp_parse_required_field(const char *value, int *seen,
@@ -24,12 +25,30 @@ static aula_status aula_sdp_parse_required_field(const char *value, int *seen,
   return AULA_STATUS_OK;
 }
 
+/* The only line in which other than ASCII text is allowed; it is not kept. */
+static aula_status aula_sdp_parse_session_name(aula_sdp_parse_context *context,
+                                                 const char *value) {
+  if (context->seen_name || *value == '\0') return AULA_STATUS_INVALID_DATA;
+  context->seen_name = 1;
+  return AULA_STATUS_OK;
+}
+
+static int aula_sdp_line_is_text(const char *line) {
+  const unsigned char *character = (const unsigned char *)line;
+  if (line[0] != 's') return aula_sdp_valid_text(line);
+  while (*character >= 0x20U && *character != 0x7fU) ++character;
+  return *character == '\0';
+}
+
+/* For the whole session or for one media section (RFC 4566 5.7). */
 static aula_status aula_sdp_parse_connection(aula_sdp_parse_context *context,
                                                 char *value) {
+  char *address = context->current == NULL ?
+      context->session->connection_address : context->current->connection_address;
   char *words[4];
   size_t count;
   unsigned int octets[4];
-  if (context->current != NULL || context->seen_connection ||
+  if (address[0] != '\0' ||
       !aula_sdp_split_words(value, words, 4U, &count) || count != 3U ||
       !aula_sdp_ascii_equal(words[0], "IN") || !aula_sdp_ascii_equal(words[1], "IP4") ||
       /* Flawfinder: ignore - argument NUL-terminated */
@@ -37,8 +56,7 @@ static aula_status aula_sdp_parse_connection(aula_sdp_parse_context *context,
       !aula_sdp_valid_text(words[2]) ||
       aula_sdp_parse_ipv4(words[2], octets) != AULA_STATUS_OK) return AULA_STATUS_INVALID_DATA;
   /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(context->session->connection_address, words[2], strlen(words[2]) + 1U);
-  context->seen_connection = 1;
+  (void)memcpy(address, words[2], strlen(words[2]) + 1U);
   return AULA_STATUS_OK;
 }
 
@@ -65,7 +83,8 @@ static aula_status aula_sdp_parse_rtcp(aula_sdp_stored_media *media, char *value
   if (space != NULL) *space++ = '\0';
   if (!aula_sdp_parse_u16(value, &port) || port == 0U ||
       (space != NULL && !aula_sdp_valid_text(space))) return AULA_STATUS_INVALID_DATA;
-  media->value.rtcp_port = port;
+  media->declared_rtcp_port = port;
+  if (!media->value.rtcp_mux) media->value.rtcp_port = port;
   return space == NULL ? AULA_STATUS_OK : aula_sdp_parse_rtcp_address(media, space);
 }
 
@@ -93,7 +112,8 @@ static aula_status aula_sdp_parse_attribute(aula_sdp_parse_context *context,
   if (strncmp(attribute, "fmtp:", 5U) == 0)
     return aula_sdp_parse_fmtp(context->current, attribute + 5);
   if (strncmp(attribute, "crypto:", 7U) == 0)
-    return aula_sdp_parse_crypto(context->current, attribute + 7);
+    return aula_sdp_parse_crypto(context->current, attribute + 7,
+                                 context->refuse_others);
   if (aula_sdp_is_direction_attribute(attribute)) {
     return aula_sdp_set_direction(context->current, attribute, &context->session_direction,
                                    &context->has_session_direction);
@@ -101,15 +121,29 @@ static aula_status aula_sdp_parse_attribute(aula_sdp_parse_context *context,
   return AULA_STATUS_OK;
 }
 
+static aula_status aula_sdp_parse_media_line(aula_sdp_parse_context *context,
+                                               char *value) {
+  aula_sdp_stored_media *media = NULL;
+  aula_status status = aula_sdp_parse_media(context->session, value,
+                                             context->refuse_others, &media);
+  if (status != AULA_STATUS_OK) return status;
+  context->current = media;
+  context->in_refused = media == NULL;
+  return AULA_STATUS_OK;
+}
+
 static aula_status aula_sdp_parse_line(aula_sdp_parse_context *context, char *line) {
   switch (line[0]) {
     case 'v': return aula_sdp_parse_required_field(line + 2, &context->seen_version, 1);
     case 'o': return aula_sdp_parse_required_field(line + 2, &context->seen_origin, 0);
-    case 's': return aula_sdp_parse_required_field(line + 2, &context->seen_name, 0);
+    case 's': return aula_sdp_parse_session_name(context, line + 2);
     case 't': return aula_sdp_parse_required_field(line + 2, &context->seen_time, 0);
-    case 'c': return aula_sdp_parse_connection(context, line + 2);
-    case 'm': return aula_sdp_parse_media(context->session, line + 2, &context->current);
-    case 'a': return aula_sdp_parse_attribute(context, line + 2);
+    /* Nothing of a refused section applies to another one or the session. */
+    case 'c': return context->in_refused ? AULA_STATUS_OK :
+        aula_sdp_parse_connection(context, line + 2);
+    case 'm': return aula_sdp_parse_media_line(context, line + 2);
+    case 'a': return context->in_refused ? AULA_STATUS_OK :
+        aula_sdp_parse_attribute(context, line + 2);
     default: return AULA_STATUS_OK;
   }
 }
@@ -129,7 +163,7 @@ static aula_status aula_sdp_next_line(char *copy, size_t length, size_t *offset,
   if (line_length < 2U || line_length > AULA_SDP_MAX_LINE_BYTES || copy[start + 1U] != '=')
     return AULA_STATUS_INVALID_DATA;
   copy[start + line_length] = '\0';
-  if (!aula_sdp_valid_text(&copy[start])) return AULA_STATUS_INVALID_DATA;
+  if (!aula_sdp_line_is_text(&copy[start])) return AULA_STATUS_INVALID_DATA;
   *out_line = &copy[start];
   return AULA_STATUS_OK;
 }
@@ -144,7 +178,7 @@ static void aula_sdp_apply_session_direction(aula_sdp_parse_context *context) {
 
 static aula_status aula_sdp_validate_parsed_media(const aula_sdp_parse_context *context,
                                                      int strict_offer, int video) {
-  return strict_offer ? aula_sdp_validate_media(video ? &context->session->video :
+  return strict_offer ? aula_sdp_validate_offer_media(video ? &context->session->video :
                                                    &context->session->audio, video) :
                         aula_sdp_validate_answer_media(video ? &context->session->video :
                                                           &context->session->audio, video);
@@ -154,8 +188,13 @@ static aula_status aula_sdp_validate_parsed_session(const aula_sdp_parse_context
                                                        int strict_offer) {
   aula_status status;
   if (!context->seen_version || !context->seen_origin || !context->seen_name ||
-      !context->seen_time || !context->seen_connection) return AULA_STATUS_INVALID_DATA;
-  status = aula_sdp_validate_parsed_media(context, strict_offer, 1);
+      !context->seen_time ||
+      (!context->session->video_off &&
+       aula_sdp_media_address(context->session, &context->session->video)[0] == '\0') ||
+      aula_sdp_media_address(context->session, &context->session->audio)[0] == '\0')
+    return AULA_STATUS_INVALID_DATA;
+  status = context->session->video_off ? AULA_STATUS_OK :
+      aula_sdp_validate_parsed_media(context, strict_offer, 1);
   return status == AULA_STATUS_OK ?
              aula_sdp_validate_parsed_media(context, strict_offer, 0) : status;
 }
@@ -174,12 +213,11 @@ static int aula_sdp_diagnostic_field(const char *line) {
 /* Field identifiers are fixed categories; never print input SDP or keys. */
 static void aula_sdp_log_parse_failure(const char *stage, aula_status status,
     unsigned line_number, int field, const aula_sdp_parse_context *context) {
-  (void)fprintf(stderr,
-      "aula-sipd: sdp-stage=%s code=%d line=%u field=%d media_scope=%d session_connection=%d video_present=%d audio_present=%d\n",
+  aula_log_diagnostic(AULA_LOG_WARNING,
+      "sdp-stage=%s code=%d line=%u field=%d media_scope=%d session_connection=%d video_present=%d audio_present=%d",
       stage, (int)status, line_number, field, context->current != NULL,
-      context->seen_connection, context->session->video.present,
+      context->session->connection_address[0] != '\0', context->session->video.present,
       context->session->audio.present);
-  (void)fflush(stderr);
 }
 
 static aula_status aula_sdp_validate_and_log(
@@ -216,6 +254,7 @@ static aula_status aula_sdp_parse_session(aula_bytes input, int strict_offer,
   /* nosemgrep */ /* Flawfinder: ignore - length bounded */
   (void)memcpy(copy, input.data, input.length);
   copy[input.length] = '\0';
+  context.refuse_others = strict_offer;
   while (offset < input.length && status == AULA_STATUS_OK) {
     char *line;
     ++line_number;

@@ -142,6 +142,31 @@ aula_status aula_h264_depacketizer_create(uint32_t maximum_access_unit_bytes,
   return AULA_STATUS_OK;
 }
 
+static int nal_is_slice(uint8_t header) {
+  return (header & 0x1fU) >= 1U && (header & 0x1fU) <= 5U;
+}
+
+int aula_h264_payload_begins_picture(aula_bytes payload) {
+  const uint8_t *data = payload.data;
+  size_t length = payload.length;
+  size_t slice = 1U;
+  uint8_t header;
+  if (data == NULL || length == 0U) return 0;
+  header = data[0];
+  if ((header & 0x1fU) == 24U) {
+    if (length < 4U) return 0;
+    data += 3U;
+    length -= 3U;
+    header = data[0];
+  } else if ((header & 0x1fU) == 28U) {
+    if (length < 3U || (data[1] & 0x80U) == 0U) return 0;
+    header = data[1];
+    slice = 2U;
+  }
+  return !nal_is_slice(header) ||
+      (length > slice && (data[slice] & 0x80U) != 0U);
+}
+
 aula_status aula_h264_depacketizer_push(aula_h264_depacketizer *state,
                                           const aula_rtp_packet *packet,
                                           aula_mutable_bytes *output, int *complete) {

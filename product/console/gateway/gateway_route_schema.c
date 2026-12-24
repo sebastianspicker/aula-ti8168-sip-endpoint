@@ -123,9 +123,28 @@ int gateway_schema_media_request(const char *body) {
   return valid;
 }
 
+/* The same limits as aula-sipd's request decoder. */
+static int daemon_credential(json_t *value, size_t minimum) {
+  const char *text = json_string_value(value);
+  size_t index;
+  if (text == NULL) return 0;
+  for (index = 0U; text[index] != '\0'; ++index)
+    if ((unsigned char)text[index] < 0x20U || (unsigned char)text[index] > 0x7eU) return 0;
+  return index >= minimum && index <= 256U;
+}
+
 int gateway_schema_credentials_request(const char *body) {
   static const char *const k[] = {"password", "username"};
-  return gateway_schema_keys(body, k, 2U);
+  json_error_t error;
+  json_t *root;
+  int valid;
+  /* That decoder reads no escapes, so a quote or a backslash cannot be sent. */
+  if (!gateway_schema_keys(body, k, 2U) || strchr(body, '\\') != NULL) return 0;
+  root = gateway_parse_json(body, &error);
+  valid = daemon_credential(json_object_get(root, "username"), 1U) &&
+      daemon_credential(json_object_get(root, "password"), 12U);
+  json_decref(root);
+  return valid;
 }
 
 int gateway_schema_diagnostics_request(const char *body) {

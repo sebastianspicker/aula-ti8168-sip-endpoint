@@ -86,6 +86,8 @@ struct aula_sip_dialog {
 
 int aula_sip_copy(char *destination, size_t capacity, const char *source);
 int aula_sip_text_is_safe(const char *text, size_t maximum);
+/* A quoted string that needs no escapes, such as "My PBX". */
+int aula_sip_realm_is_safe(const char *realm);
 int aula_sip_transport_is_valid(const aula_sip_transport_info *transport);
 int aula_sip_transport_matches(const aula_sip_transport_info *left,
                                 const aula_sip_transport_info *right);

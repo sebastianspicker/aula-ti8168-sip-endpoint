@@ -82,7 +82,8 @@ copy.
 [`gateway/config/aula-console.example.conf`](gateway/config/aula-console.example.conf)
 is a schema example, not production configuration. The required policy defines
 the browser Origin policy, daemon control socket, account store, expected daemon
-UID, and optional fixed preview source. Set `allowed_origin` to `"device"` for
+UID, and fixed preview source (the three preview keys are required even when the
+preview is disabled). Set `allowed_origin` to `"device"` for
 DHCP devices: the gateway matches HTTPS origins against nginx's local connection
 address and port, without trusting browser-supplied hostnames. An explicit
 `https://...` value retains the fixed-origin policy. The FastCGI process loads the strict
@@ -122,8 +123,8 @@ administrator before loading protected data. Its groups are:
 
 The previous Zoom interface retains its administrator-only navigation.
 
-State operations hold a gateway mutex; daemon exchanges hold a separate control
-mutex. Transactions copy bounded requests and principals, recheck authorization,
+State operations hold a gateway mutex; daemon exchanges use separate read and
+mutation control lanes. Transactions copy bounded requests and principals, recheck authorization,
 expiry and completed idempotency after waiting, then finish under the state
 mutex. Local routes continue during daemon I/O. Revocation before admission
 prevents dispatch; already-issued commands finish without stale session writes,

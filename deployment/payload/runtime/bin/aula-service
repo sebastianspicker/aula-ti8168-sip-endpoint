@@ -2,10 +2,12 @@
 # Dispatches only fixed, version-owned production component paths.
 set -eu
 
+nginx_logs=
 case ${1:-} in
     web)
         executable=/opt/aula-ti8168-sip-endpoint/current/bin/nginx
         log=/run/aula-state/nginx/service.log
+        nginx_logs='/run/aula-state/nginx/nginx-error.log /run/aula-state/nginx/nginx-access.log'
         set -- "$executable" -p /run/aula-state/nginx \
             -e /run/aula-state/nginx/nginx-error.log \
             -c /opt/aula-ti8168-sip-endpoint/current/etc/nginx/nginx.conf \
@@ -36,8 +38,25 @@ esac
     printf '%s\n' "error: production component is absent: $executable" >&2
     exit 78
 }
-# shortcut: rotates only at service start; add a size-capped writer if a single run outgrows 1 MiB
-if [ -f "$log" ] && [ "$(wc -c < "$log")" -gt 1048576 ]; then
-    mv -f "$log" "$log.1"
-fi
+# The logs lie on the board's flash and nothing else limits them. Next to the
+# service, under its identity, this keeps the newest 256 KiB of a log that has
+# outgrown 1 MiB. All writers append, so they go on at the new end; a line
+# written during the cut itself can be lost. It holds nothing open below the state mount and ends within ten minutes of the service.
+# shellcheck disable=SC2016 # the inner shell expands it
+cap_logs='
+while :; do
+    for log; do
+        [ -f "$log" ] && [ ! -L "$log" ] && [ "$(wc -c < "$log")" -gt 1048576 ] || continue
+        kept=$(mktemp /tmp/aula-log.XXXXXX) || {
+            echo "aula-service: no temporary file, so this log cannot be limited" >> "$log"
+            continue
+        }
+        tail -c 262144 "$log" > "$kept" && : > "$log" && cat "$kept" >> "$log"
+        rm -f "$kept"
+    done
+    sleep 600
+    kill -0 "$0" 2>/dev/null || exit 0
+done'
+# shellcheck disable=SC2086 # two fixed paths or nothing
+(cd / && exec sh -c "$cap_logs" "$$" "$log" $nginx_logs) </dev/null >/dev/null 2>&1 &
 exec "$@" >> "$log" 2>&1

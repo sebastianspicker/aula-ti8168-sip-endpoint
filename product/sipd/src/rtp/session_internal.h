@@ -23,12 +23,12 @@ struct aula_rtp_session {
   uint8_t outbound_payloads[128];
   size_t outbound_payload_count;
   uint32_t maximum_packet_bytes;
-  uint64_t rebind_epoch;
   uint64_t remote_target_epoch;
   uint16_t highest_sequence;
   uint64_t sequence_window;
   int source_locked;
   int source_ssrc_learned;
+  int source_released;   /* the next SSRC may be another one */
   int rtcp_source_locked;
   int remote_target_set;
   int srtp_enabled;
@@ -47,6 +47,9 @@ uint32_t aula_rtp_read_u32(const uint8_t *data);
 int aula_rtp_address_is_valid(const uint8_t *address, uint8_t address_length);
 int aula_rtp_source_is_valid(const aula_rtp_source *source);
 int aula_rtp_remote_target_is_valid(const aula_rtp_remote_target *target);
+/* The stream has ended or fallen silent: its address and port stay locked, but
+ * they may start a new stream with another SSRC. */
+void aula_rtp_session_release_source(aula_rtp_session *session);
 int aula_rtp_payload_is_accepted(const aula_rtp_session *session, uint8_t payload_type);
 int aula_rtp_payload_is_sendable(const aula_rtp_session *session,
                                   uint8_t payload_type);

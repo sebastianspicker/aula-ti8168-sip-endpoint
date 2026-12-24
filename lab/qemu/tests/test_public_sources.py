@@ -149,7 +149,8 @@ class InventoryTests(unittest.TestCase):
 
     def test_firmware_images_fail_outside_inventoried_roots(self) -> None:
         for path in ("docs/rootfs.ubi", "product/sipd/kernel.uImage", "deployment/nand.BIN",
-                     "docs/rootfs.bin.gz", "product/.ubi", "deployment/board.dtb"):
+                     "docs/rootfs.bin.gz", "product/.ubi", "deployment/board.dtb",
+                     "docs/uImage", "product/rootfs.tgz", "deployment/nand.raw", "docs/boot/MLO"):
             with self.subTest(index=path), self.assertRaisesRegex(ValueError, "private/generated artifact in Git index"):
                 self.check(index_paths={path: BLOB})
             with self.subTest(untracked=path), self.assertRaisesRegex(ValueError, "private firmware/image artifact"):

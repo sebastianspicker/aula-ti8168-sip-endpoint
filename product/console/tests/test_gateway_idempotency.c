@@ -1,12 +1,22 @@
 /* Idempotency replay and request-schema validation of the console gateway,
  * driven through aula_gateway_handle() with a fake control daemon.  One
  * in-memory operator account is created (PBKDF2 is 600000 iterations). */
+#if defined(__APPLE__)
+#define _DARWIN_C_SOURCE 1
+#else
+#define _GNU_SOURCE 1
+#endif
 #define _POSIX_C_SOURCE 200809L
 
-#include "gateway.h"
+#include "gateway_internal.h"
 #include "gateway_test.h"
 
 #include "aula_sipd/control_protocol.h"
+
+#include <limits.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
 
 #define TEST_ORIGIN "https://aula.test"
 #define OPERATOR_PASSWORD "operator-password-1"
@@ -55,7 +65,8 @@ static aula_gateway_request base_request(const char *method, const char *path,
 
 static int login_operator(aula_gateway *gateway, session_fixture *session) {
   static aula_gateway_response response;
-  aula_gateway_request request = base_request("POST", "/zoom/api/v1/auth/login", 1000U);
+  /* A session is dated by when its password hash finished: leave a margin. */
+  aula_gateway_request request = base_request("POST", "/zoom/api/v1/auth/login", 960U);
   const char *marker;
   const char *end;
   request.body = "{\"username\":\"operator_user\",\"password\":\"" OPERATOR_PASSWORD "\"}";
@@ -222,6 +233,75 @@ static void test_recent_write_failure_keeps_call_result(aula_gateway *gateway,
   gateway->config.account_store_path = NULL;
 }
 
+typedef struct user_creation {
+  aula_gateway *gateway;
+  aula_gateway_request request;
+  long delay_milliseconds;
+  aula_gateway_response response;
+} user_creation;
+
+static void *create_user(void *context) {
+  user_creation *creation = context;
+  struct timespec wait = {0, creation->delay_milliseconds * 1000000L};
+  (void)nanosleep(&wait, NULL);
+  GATEWAY_CHECK(aula_gateway_handle(creation->gateway, &creation->request, NULL, NULL,
+                                    &creation->response));
+  return NULL;
+}
+
+/* The retry arrives while the first request is still hashing. */
+static void test_retry_during_account_creation(void) {
+  static aula_gateway gateway;
+  static user_creation creations[2];
+  static char store[PATH_MAX + 16];
+  char directory[512];
+  char resolved[PATH_MAX];
+  const char *base = getenv("TMPDIR");
+  aula_gateway_config config;
+  char set_cookie[256] = {0};
+  char cookie[96];
+  char csrf[65];
+  pthread_t threads[2];
+  size_t index;
+  /* Account changes are only kept when they can be saved. */
+  (void)snprintf(directory, sizeof(directory), "%s/aula-users-XXXXXX",
+                 base == NULL || *base == '\0' ? "/tmp" : base);
+  GATEWAY_CHECK(mkdtemp(directory) != NULL && realpath(directory, resolved) != NULL);
+  (void)snprintf(store, sizeof(store), "%s/account.json", resolved);
+  (void)memset(&config, 0, sizeof(config));
+  config.allowed_origin = TEST_ORIGIN;
+  config.log_line = gateway_test_discard_log;
+  config.account_store_path = store;
+  aula_gateway_init(&gateway, &config);
+  gateway.accounts[0].configured = 1;
+  gateway.accounts[0].role = AULA_GATEWAY_ROLE_ADMIN;
+  (void)snprintf(gateway.accounts[0].username, sizeof(gateway.accounts[0].username), "admin");
+  gateway.account_revision = 1U;
+  GATEWAY_CHECK(gateway_new_session(&gateway, "admin", AULA_GATEWAY_ROLE_ADMIN, 1000U,
+                                    set_cookie, csrf) != NULL);
+  (void)snprintf(cookie, sizeof(cookie), "%.*s", (int)strcspn(set_cookie, ";"), set_cookie);
+  for (index = 0U; index < 2U; ++index) {
+    creations[index].gateway = &gateway;
+    creations[index].delay_milliseconds = (long)index * 20;
+    creations[index].request = base_request("POST", "/zoom/api/v1/users", 1001U);
+    creations[index].request.cookie = cookie;
+    creations[index].request.csrf_token = csrf;
+    creations[index].request.idempotency_key = KEY_ONE;
+    creations[index].request.body = "{\"username\":\"newbie\",\"password\":\"newbie password\","
+                                    "\"role\":\"viewer\",\"revision\":1}";
+  }
+  for (index = 0U; index < 2U; ++index)
+    GATEWAY_CHECK(pthread_create(&threads[index], NULL, create_user, &creations[index]) == 0);
+  for (index = 0U; index < 2U; ++index)
+    GATEWAY_CHECK(pthread_join(threads[index], NULL) == 0);
+  GATEWAY_CHECK(creations[0].response.status == 201U);
+  GATEWAY_CHECK(creations[1].response.status == 201U);
+  GATEWAY_CHECK(strcmp(creations[0].response.body, creations[1].response.body) == 0);
+  GATEWAY_CHECK(gateway.account_revision == 2U);
+  /* Only the one file written above, in the directory made above. */
+  GATEWAY_CHECK(unlink(store) == 0 && rmdir(resolved) == 0);
+}
+
 int main(void) {
   static aula_gateway gateway;
   static fake_control fake;
@@ -242,5 +322,6 @@ int main(void) {
   test_failed_call_is_not_cached(&gateway, &session, &fake);
   test_schema_validation(&gateway, &session, &fake);
   test_recent_write_failure_keeps_call_result(&gateway, &session, &fake);
+  test_retry_during_account_creation();
   return gateway_test_result("test_gateway_idempotency");
 }

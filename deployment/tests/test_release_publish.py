@@ -32,7 +32,9 @@ class ReleasePublishTest(unittest.TestCase):
             (tmp / "verify-payload.sh").write_text('[ -e "$2/ok" ]\n')
             body = (PRELUDE + f"SCRIPT_DIR={tmp}\nRELEASES={tmp}/releases\nJOURNAL={tmp}/journal\n"
                     "version=1.0\nmanifest_sha=abc\nrelease=$RELEASES/$version\n"
-                    "record() { printf '%s\\n' \"$1\" >> \"$JOURNAL\"; }\nrequire_live_payload_layout() { :; }\n"
+                    f"CURRENT={tmp}/current\ndurability_barrier() {{ :; }}\nroot_owned_tree() {{ :; }}\n"
+                    "record() { grep -Fxq \"$1\" \"$JOURNAL\" || printf '%s\\n' \"$1\" >> \"$JOURNAL\"; }\n"
+                    "require_live_payload_layout() { :; }\n"
                     + function_text("install.sh", "publish_release") + "\npublish_release\n")
             result = run_sh(tmp / "run.sh", body)
             return result, (tmp / "journal").read_text()
@@ -42,8 +44,16 @@ class ReleasePublishTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(journal, "release:1.0\nrelease-sha256:1.0:abc\n")
 
-    def test_journaled_or_unverified_release_still_dies(self):
-        for journal, verified in (("release:1.0\n", True), ("", False)):
+    def test_recorded_inactive_release_is_taken(self):
+        for journal in ("release:1.0\n", "release:1.0\nrelease-sha256:1.0:abc\n"):
+            with self.subTest(journal=journal):
+                result, after = self.publish(journal, verified=True)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(after, "release:1.0\nrelease-sha256:1.0:abc\n")
+
+    def test_other_digest_or_unverified_release_dies(self):
+        for journal, verified in (("release:1.0\nrelease-sha256:1.0:def\n", True), ("release:1.0\n", False),
+                                  ("", False)):
             with self.subTest(journal=journal, verified=verified):
                 result, _ = self.publish(journal, verified)
                 self.assertIn("release already exists", result.stderr)

@@ -7,6 +7,7 @@
 #define _POSIX_C_SOURCE 200809L
 #include "config_private.h"
 #include "../sip/crc_route.h"
+#include "aula_sipd/sip.h"
 #include "aula_sipd/backend.h"
 #include "aula_sipd/media_aec.h"
 #include <errno.h>
@@ -17,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/un.h>
 #include <unistd.h>
 
 void aula_config_bind_view(aula_config *config) {
@@ -83,7 +85,7 @@ void aula_config_defaults(aula_config *config) {
   config->view.limits.video_access_unit_bytes = AULA_SIPD_MAX_VIDEO_ACCESS_UNIT_BYTES;
   config->view.limits.audio_frame_bytes = AULA_SIPD_MAX_AUDIO_FRAME_BYTES;
   config->view.limits.control_message_bytes = AULA_SIPD_MAX_CONTROL_MESSAGE_BYTES;
-  config->view.limits.video_queue_frames = 8U;
+  config->view.limits.video_queue_frames = 128U;
   config->view.limits.audio_queue_frames = 10U;
   config->view.limits.reconnect_attempts = 3U;
   config->view.limits.log_events_per_interval = 120U;
@@ -167,9 +169,9 @@ static aula_status validate_regular_file(const char *path) {
   return status;
 }
 
-/* control_socket applies the server's rule from src/control/local.c: parent owned
- * by the daemon, no group or other write bit, sticky or not. */
-static aula_status validate_output_path(const char *path, int control_socket) {
+/* The server's rule from src/control/local.c: parent owned by the daemon, no
+ * group or other write bit, sticky or not. */
+static aula_status validate_control_socket_path(const char *path) {
   char parent[PATH_MAX];
   char *slash;
   struct stat existing;
@@ -189,9 +191,7 @@ static aula_status validate_output_path(const char *path, int control_socket) {
   }
   *slash = '\0';
   if (lstat(parent, &parent_details) != 0 || !S_ISDIR(parent_details.st_mode) ||
-      (control_socket != 0
-           ? parent_details.st_uid != geteuid() || (parent_details.st_mode & 0022U) != 0U
-           : (parent_details.st_mode & 0022U) != 0U && (parent_details.st_mode & S_ISVTX) == 0U)) {
+      parent_details.st_uid != geteuid() || (parent_details.st_mode & 0022U) != 0U) {
     return AULA_STATUS_CONFIGURATION_ERROR;
   }
   return AULA_STATUS_OK;
@@ -209,6 +209,13 @@ static int public_sip_uri_is_valid(const char *uri) {
   for (cursor = uri + 4; *cursor != '\0'; ++cursor) if (!sip_uri_character_is_valid((unsigned char)*cursor)) return 0;
   return 1;
 }
+/* The SIP adapter refuses a local URI it could not dial, such as one without
+ * a user part. */
+static int local_sip_uri_is_valid(const char *uri) {
+  aula_sip_dial_target target;
+  return public_sip_uri_is_valid(uri) &&
+      aula_sip_parse_dial_target(uri, &target) == AULA_STATUS_OK;
+}
 static int public_zoom_network_settings_are_valid(const aula_config *config) {
   if (config->view.enable_tls == 0 || config->tls_ca_file[0] == '\0' ||
       config->view.media_security_policy != REQUIRE_SRTP) return 0;
@@ -216,6 +223,7 @@ static int public_zoom_network_settings_are_valid(const aula_config *config) {
     return config->sip_registrar_uri[0] == '\0';
   if (strcmp(config->sip_profile, "zoom_proxy") == 0)
     return public_sip_uri_is_valid(config->sip_registrar_uri) &&
+        aula_sip_registrar_uri_is_valid(config->sip_registrar_uri) &&
         config->auth_username[0] != '\0' && config->auth_secret_file[0] != '\0';
   return 0;
 }
@@ -230,7 +238,7 @@ static int network_settings_are_valid(const aula_config *config) {
       (config->view.enable_tls != 0) ||
       !profile_media_security_policy_is_valid(config)) return 0;
   if (config->view.enable_public_network) {
-    if (config->sip_uri[0] == '\0' || !public_sip_uri_is_valid(config->sip_uri)) return 0;
+    if (!local_sip_uri_is_valid(config->sip_uri)) return 0;
     if (strcmp(config->sip_profile, "zoom_direct") == 0 ||
         strcmp(config->sip_profile, "zoom_proxy") == 0)
       return public_zoom_network_settings_are_valid(config);
@@ -258,9 +266,10 @@ static int aec_settings_are_valid(const aula_config *config) {
       config->view.aec_reference_delay_frames <= AULA_AEC_MAX_DELAY_FRAMES &&
       (config->view.aec_delay_calibrated == 0 || config->view.aec_enabled != 0);
 }
+/* A re-INVITE needs its two port pairs while the call still holds two. */
 static int runtime_limits_are_valid(const aula_config *config) {
   const aula_config_limits *limits = &config->view.limits;
-  return config->view.foreground && config->view.rtp_mtu >= 256U && config->view.rtp_mtu <= limits->rtp_packet_bytes && (config->view.local_rtp_port_min & 1U) == 0U && (config->view.local_rtp_port_max & 1U) == 0U && config->view.local_rtp_port_min <= 65532U && config->view.local_rtp_port_max >= config->view.local_rtp_port_min + 2U && limit_is_within(limits->video_queue_frames, 1U, 128U) && limit_is_within(limits->audio_queue_frames, 1U, 128U) && limit_is_within(limits->log_events_per_interval, 1U, 10000U) && (config->view.local_control_socket_mode == 0600U || config->view.local_control_socket_mode == 0660U) && config->view.control_gateway_uid != UINT32_MAX && aec_settings_are_valid(config);
+  return config->view.foreground && config->view.rtp_mtu >= 256U && config->view.rtp_mtu <= limits->rtp_packet_bytes && (config->view.local_rtp_port_min & 1U) == 0U && (config->view.local_rtp_port_max & 1U) == 0U && (uint32_t)config->view.local_rtp_port_max >= (uint32_t)config->view.local_rtp_port_min + 6U && limit_is_within(limits->video_queue_frames, 1U, 128U) && limit_is_within(limits->audio_queue_frames, 1U, 128U) && limit_is_within(limits->log_events_per_interval, 1U, 10000U) && (config->view.local_control_socket_mode == 0600U || config->view.local_control_socket_mode == 0660U) && config->view.control_gateway_uid != UINT32_MAX && aec_settings_are_valid(config);
 }
 /* Peer UID is the control socket's only authorisation, so an enabled socket
  * must name the gateway's dedicated account: never root, and never the
@@ -270,6 +279,9 @@ static int control_identity_is_valid(const aula_config *config) {
       (config->view.control_gateway_uid != 0U &&
        config->view.control_gateway_uid != 65534U);
 }
+
+/* One AAC frame of the camera decodes to 1024 samples of 16 bits. */
+#define CAMERA_AUDIO_FRAME_BYTES 2048U
 
 static int backend_settings_are_valid(const aula_config *config) {
   uint8_t authorized_rtsp[4];
@@ -281,6 +293,7 @@ static int backend_settings_are_valid(const aula_config *config) {
         config->view.media_child_uid == UINT32_MAX || config->view.media_child_gid == UINT32_MAX) return 0;
     if (aula_rtsp_authorized_uri_validate(config->video_source,
                                            config->authorized_rtsp_ipv4) != AULA_STATUS_OK) return 0;
+    if (config->view.limits.audio_frame_bytes < CAMERA_AUDIO_FRAME_BYTES) return 0;
   }
   return config->use_inherited_fixture_fds == 0 || (strcmp(config->media_backend, "fixture") == 0 && config->fixture_video_fd >= 0 && config->fixture_audio_fd >= 0);
 }
@@ -319,15 +332,16 @@ static int structural_settings_are_valid(const aula_config *config,
     *reason = "a limit is outside its supported range";
   } else if (!runtime_limits_are_valid(config)) {
     *setting = "runtime, media and control limits";
-    *reason = "foreground, rtp_mtu, RTP port range, queue sizes, log rate, socket mode, "
-              "gateway_uid or AEC settings are out of range";
+    *reason = "foreground, rtp_mtu, RTP port range (four even ports), queue sizes, log rate, "
+              "socket mode, gateway_uid or AEC settings are out of range";
   } else if (!control_identity_is_valid(config)) {
     *setting = "control.gateway_uid";
     *reason = "with local control enabled it must be the gateway's dedicated UID, "
               "not 0 (root) or 65534 (nobody)";
   } else if (!backend_settings_are_valid(config)) {
     *setting = "media.backend";
-    *reason = "backend, child identity, video source or authorized RTSP target is invalid";
+    *reason = "backend, child identity, video source, authorized RTSP target or "
+              "limits.audio_frame_bytes (2048 or more for a camera) is invalid";
   } else {
     return 1;
   }
@@ -343,13 +357,9 @@ static const char *output_path_reason(aula_status status) {
 
 static aula_status validate_runtime_paths(const aula_config *config,
                                           aula_config_diagnostic *diagnostic) {
-  aula_status status = validate_output_path(config->pid_file, 0);
-  if (status != AULA_STATUS_OK) {
-    aula_config_diagnose(diagnostic, status, 0U, "runtime.pid_file",
-                         output_path_reason(status));
-    return status;
-  }
-  status = aula_config_validate_runtime_settings_path(
+  struct sockaddr_un address;
+  /* pid_file is accepted for older configurations, but nothing uses it. */
+  aula_status status = aula_config_validate_runtime_settings_path(
       config->runtime_settings_file);
   if (status != AULA_STATUS_OK) {
     aula_config_diagnose(diagnostic, status, 0U, "runtime.settings_file",
@@ -359,7 +369,13 @@ static aula_status validate_runtime_paths(const aula_config *config,
     return status;
   }
   if (!config->view.enable_local_control) return AULA_STATUS_OK;
-  status = validate_output_path(config->local_control_socket, 1);
+  /* Flawfinder: ignore - argument NUL-terminated */
+  if (strlen(config->local_control_socket) >= sizeof(address.sun_path)) {
+    aula_config_diagnose(diagnostic, AULA_STATUS_CONFIGURATION_ERROR, 0U,
+                         "control.unix_socket_path", "is too long for a Unix socket");
+    return AULA_STATUS_CONFIGURATION_ERROR;
+  }
+  status = validate_control_socket_path(config->local_control_socket);
   if (status != AULA_STATUS_OK)
     aula_config_diagnose(diagnostic, status, 0U, "control.unix_socket_path",
                          output_path_reason(status));

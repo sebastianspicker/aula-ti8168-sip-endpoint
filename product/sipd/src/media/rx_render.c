@@ -1,6 +1,7 @@
 #include "session_private.h"
 #include "aula_sipd/platform.h"
 #include "aula_sipd/rtcp.h"
+#include "../rtcp/framing.h"
 #include <string.h>
 
 static void request_pli(aula_media_session *session, uint64_t now_ns);
@@ -161,11 +162,11 @@ static aula_status render_video(aula_media_session *session, const aula_rtp_pack
   if (access_unit.length == 0U || complete == 0) return AULA_STATUS_AGAIN;
   status = cache_parameter_sets(session, (aula_bytes){access_unit.data, access_unit.length},
                                 &has_idr, &has_sps, &has_pps);
-  if (status != AULA_STATUS_OK) return status;
+  if (status != AULA_STATUS_OK) return recover_video_packet(session, status);
   if (has_idr != 0) {
     status = restore_parameter_sets(session, (aula_bytes){access_unit.data, access_unit.length},
                                     has_sps, has_pps, &render_access_unit);
-    if (status != AULA_STATUS_OK) return status;
+    if (status != AULA_STATUS_OK) return recover_video_packet(session, status);
   } else render_access_unit = (aula_bytes){access_unit.data, access_unit.length};
   (void)memset(&frame, 0, sizeof(frame));
   frame.kind = AULA_MEDIA_VIDEO_H264_ANNEX_B;
@@ -243,15 +244,19 @@ static void account_underrun(aula_media_session *session,
 }
 
 static void request_pli(aula_media_session *session, uint64_t now_ns) {
-  uint8_t wire[16];
+  uint8_t wire[AULA_RTCP_COMPOUND_PREFIX_BYTES + 12U];
   aula_mutable_bytes output = {wire, sizeof(wire), 0U};
+  aula_mutable_bytes request;
   aula_rtcp_feedback feedback = {session->video.identity.ssrc, session->video.received_ssrc, 1, 0};
-  aula_rtcp_feedback_policy policy = {0, 0, 1, 0};
+  aula_rtcp_feedback_policy policy = {1, 0};
   if (session->video.transport == NULL || feedback.media_ssrc == 0U ||
       (session->last_receive_pli_ns != 0U && now_ns >= session->last_receive_pli_ns &&
        now_ns - session->last_receive_pli_ns < (uint64_t)AULA_MEDIA_SESSION_FEEDBACK_MINIMUM_INTERVAL_MS * UINT64_C(1000000))) return;
-  if (aula_rtcp_build_feedback(&feedback, &policy, &output) == AULA_STATUS_OK &&
-      aula_rtp_session_send_rtcp(session->video.transport, (aula_bytes){output.data, output.length}) == AULA_STATUS_OK)
+  if (aula_rtcp_begin_compound(feedback.sender_ssrc, session->config.local_cname, &output) != AULA_STATUS_OK) return;
+  request = (aula_mutable_bytes){output.data + output.length, output.capacity - output.length, 0U};
+  if (aula_rtcp_build_feedback(&feedback, &policy, &request) == AULA_STATUS_OK &&
+      aula_rtp_session_send_rtcp(session->video.transport,
+          (aula_bytes){output.data, output.length + request.length}) == AULA_STATUS_OK)
     session->last_receive_pli_ns = now_ns;
 }
 
@@ -277,7 +282,9 @@ aula_status aula_media_session_playout_stream_internal(aula_media_session *sessi
     status = render_packet(session, stream, &packet);
     if (stream == &session->audio && status != AULA_STATUS_OK) reset_aec_reference(session);
     account_render(session, stream, status, now_ns);
-    if (status == AULA_STATUS_AGAIN) status = AULA_STATUS_OK;
+    /* Receiving never ends a call: drops and renderer failures are counted
+     * above, and sending does not depend on them. */
+    status = AULA_STATUS_OK;
   }
   session->status.rx_reorder_drops = session->audio.playout.stats.dropped_packets + session->video.playout.stats.dropped_packets;
   return status;

@@ -1,7 +1,7 @@
 import { useCallback } from 'react'
 import { api, type OemCredentialsStatus } from '../api'
 import { useLivePolling } from '../hooks/useLivePolling'
-import { Button, ErrorNotice, Notice, ValueRow } from './ui'
+import { Button, ErrorNotice, Hint, ValueRow } from './ui'
 
 const ignoreConnection = () => undefined
 
@@ -16,9 +16,9 @@ function StoredStatus({ data }: { data: OemCredentialsStatus | null }) {
 export function OemCredentials() {
   const load = useCallback(async (signal: AbortSignal) => (await api.oemCredentials(signal)).data, [])
   const { data, error, refresh } = useLivePolling({ load, onConnection: ignoreConnection })
-  return <section className="settings-section oem-credentials section-gap" aria-labelledby="oem-credentials-title">
-    <h3 id="oem-credentials-title">Device connection</h3>
-    <Notice tone="info">Device connection is unavailable. Stored credential status is shown for reference; the console does not contact firmware.</Notice>
+  return <section className="settings-section" aria-labelledby="oem-credentials-title">
+    <h2 id="oem-credentials-title">Device connection</h2>
+    <Hint>Device connection is unavailable. Stored credential status is shown for reference; the console does not contact firmware.</Hint>
     <ErrorNotice error={error} />
     <StoredStatus data={data} />
     <Button onClick={() => void refresh()}>Reload stored status</Button>

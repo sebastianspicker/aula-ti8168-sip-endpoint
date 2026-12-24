@@ -59,12 +59,13 @@ class PeerEvidence:
     dialogs_completed: int = 0
     rejected_sip_packets: int = 0
     rejected_media_packets: int = 0
+    unacked_media_packets: int = 0
     outbound_video_packets: int = 0
     outbound_audio_packets: int = 0
     outbound_video_rtcp_packets: int = 0
     outbound_audio_rtcp_packets: int = 0
-    inbound_video_packets: int = 0
-    inbound_audio_packets: int = 0
+    peer_video_packets_sent: int = 0
+    peer_audio_packets_sent: int = 0
     dtmf_tone: int | None = None
     dtmf_tones: list[int] = field(default_factory=list)
     sip_source: tuple[str, int] | None = None
@@ -469,7 +470,9 @@ class SipRtpPeer:
 
     def _handle_rtp(self, descriptor: socket.socket, video: bool) -> None:
         packet, address = descriptor.recvfrom(65535)
-        if self._sip_state != "acked" or address[0] != self.authorized_source_address or not self.aula_media_port_min <= address[1] <= self.aula_media_port_max: self.evidence.rejected_media_packets += 1; return
+        # Media before the ACK, or trailing a BYE, is normal and does not fail a run.
+        if self._sip_state != "acked": self.evidence.unacked_media_packets += 1; return
+        if address[0] != self.authorized_source_address or not self.aula_media_port_min <= address[1] <= self.aula_media_port_max: self.evidence.rejected_media_packets += 1; return
         try:
             expected, ssrc = (self._video_guest, self._video_ssrc) if video else (self._audio_guest, self._audio_ssrc)
             if len(packet) >= 2 and 192 <= packet[1] <= 223:
@@ -484,8 +487,8 @@ class SipRtpPeer:
     def _send_inbound_media(self) -> None:
         if self._inbound_sent or self._video_guest is None or self._audio_guest is None: return
         sps = b"\x67" + bytes.fromhex(self._h264_profile_level_id)
-        for sequence, nal in enumerate((sps, b"\x68\xce\x06\xe2", b"\x65\x88\x84\x21"), 1): self.video.sendto(_rtp(96, sequence, 9000, 0x515A2001, nal, sequence == 3), self._video_guest); self.evidence.inbound_video_packets += 1
-        for sequence in range(1, 6): self.audio.sendto(_rtp(0, sequence, sequence * 160, 0x515A2002, b"\xff" * 160), self._audio_guest); self.evidence.inbound_audio_packets += 1
+        for sequence, nal in enumerate((sps, b"\x68\xce\x06\xe2", b"\x65\x88\x84\x21"), 1): self.video.sendto(_rtp(96, sequence, 9000, 0x515A2001, nal, sequence == 3), self._video_guest); self.evidence.peer_video_packets_sent += 1
+        for sequence in range(1, 6): self.audio.sendto(_rtp(0, sequence, sequence * 160, 0x515A2002, b"\xff" * 160), self._audio_guest); self.evidence.peer_audio_packets_sent += 1
         self._inbound_sent = True
 
     def _media_proven(self) -> bool:
@@ -493,7 +496,7 @@ class SipRtpPeer:
         return (
             evidence.outbound_video_packets > 0 and evidence.outbound_audio_packets > 0
             and evidence.outbound_video_rtcp_packets > 0 and evidence.outbound_audio_rtcp_packets > 0
-            and evidence.inbound_video_packets > 0 and evidence.inbound_audio_packets > 0
+            and evidence.peer_video_packets_sent > 0 and evidence.peer_audio_packets_sent > 0
         )
 
     def _maybe_send_peer_bye(self) -> None:

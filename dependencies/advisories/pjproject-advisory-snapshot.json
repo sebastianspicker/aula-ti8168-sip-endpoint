@@ -4,6 +4,7 @@
   "pin": "b7317ffcaf1d20a38eb231cf15b7b65c4734dbb4",
   "required_ancestor_commits": [
     {"advisory": "GHSA-277r-3q2j-mxcw", "commit": "d6a0e7f76611c3a6f530ee051e3e7a622bb1748c"},
+    {"advisory": "GHSA-xc62-j9h2-mp84", "commit": "acc03b57cef7a7d31b8e1f5b9117437d7e87c591"},
     {"advisory": "GHSA-382p-87mh-r3q8", "commit": "43d3bd77bb6833eab4c493503b8d564a754ddfdd"},
     {"advisory": "GHSA-893w-fmvw-qvg7", "commit": "082948b0a2ed658229fc6a50e475b411c69b0d2a"},
     {"advisory": "published DNS hardening", "commit": "5311aee398ae9d623829a6bad7b679a193c9e199"},

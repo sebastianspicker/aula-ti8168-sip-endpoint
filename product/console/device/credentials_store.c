@@ -150,8 +150,9 @@ static int save_credentials(json_t *document) {
   int fd, okay = 0;
   state_healthy = 0;
   if (!length) return 0;
-  /* A stale temporary file is never overwritten or followed. It must be
-   * validated and removed on a later startup before accepting another write. */
+  /* A stale temporary file is never overwritten or followed. The next call
+   * re-runs the startup path, which validates and removes it before another
+   * write is accepted. */
   fd = openat(state_directory, "oem-credentials.pending", O_WRONLY | O_CREAT |
       O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
   if (fd < 0) goto done;

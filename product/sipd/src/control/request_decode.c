@@ -109,12 +109,14 @@ static int parse_member(control_json_cursor *cursor, control_json_object *object
 }
 
 static int object_is_complete(control_json_cursor *cursor) {
-  skip_space(cursor);
-  if (cursor->offset >= cursor->length ||
-      cursor->data[cursor->offset] != (uint8_t)'}') return 0;
-  ++cursor->offset;
-  skip_space(cursor);
-  return cursor->offset == cursor->length;
+  size_t start = cursor->offset;
+  if (consume(cursor, (uint8_t)'}')) {
+    skip_space(cursor);
+    if (cursor->offset == cursor->length) return 1;
+  }
+  /* The brace is not the end, so the caller must meet it again and refuse it. */
+  cursor->offset = start;
+  return 0;
 }
 
 static int parse_object(aula_bytes payload, control_json_object *object) {

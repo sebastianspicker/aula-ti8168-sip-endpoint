@@ -17,24 +17,11 @@ typedef struct aula_fixture_context {
   size_t audio_capacity;
   uint64_t video_pts_ns;
   uint64_t audio_pts_ns;
-  uint64_t fingerprint;
   int opened;
   int started;
   int video_complete;
   aula_media_health health;
 } aula_fixture_context;
-
-#define AULA_FIXTURE_FNV_OFFSET UINT64_C(1469598103934665603)
-#define AULA_FIXTURE_FNV_PRIME UINT64_C(1099511628211)
-
-static void aula_fixture_hash(aula_fixture_context *context, const uint8_t *data,
-                               size_t length) {
-  size_t index;
-  for (index = 0U; index < length; ++index) {
-    context->fingerprint ^= data[index];
-    context->fingerprint *= AULA_FIXTURE_FNV_PRIME;
-  }
-}
 
 static int aula_fixture_safe_path(const char *path) {
   const char *cursor;
@@ -138,7 +125,6 @@ static aula_status aula_fixture_open(aula_media_backend *backend,
   }
   context->video_capacity = config->maximum_access_unit_bytes;
   context->audio_capacity = config->maximum_pcm_frame_bytes;
-  context->fingerprint = AULA_FIXTURE_FNV_OFFSET;
   context->opened = 1;
   return AULA_STATUS_OK;
 }
@@ -188,8 +174,6 @@ static aula_status aula_fixture_read_video(aula_media_backend *backend,
   out_frame->channels = 0U;
   out_frame->keyframe = 1;
   context->video_complete = 1;
-  aula_fixture_hash(context, (const uint8_t *)"V", 1U);
-  aula_fixture_hash(context, context->video_buffer, count);
   context->video_pts_ns += 33333333ULL;
   context->health.frames_read++;
   context->health.bytes_read += count;
@@ -227,8 +211,6 @@ static aula_status aula_fixture_read_audio(aula_media_backend *backend,
   out_frame->sample_rate = 8000U;
   out_frame->channels = 1U;
   out_frame->keyframe = 0;
-  aula_fixture_hash(context, (const uint8_t *)"A", 1U);
-  aula_fixture_hash(context, context->audio_buffer, count);
   context->audio_pts_ns += 20000000ULL;
   context->health.frames_read++;
   context->health.bytes_read += count;
@@ -317,17 +299,5 @@ aula_status aula_fixture_backend_create(aula_media_backend *out_backend) {
   }
   out_backend->vtable = &AULA_FIXTURE_VTABLE;
   out_backend->context = context;
-  return AULA_STATUS_OK;
-}
-
-aula_status aula_fixture_backend_fingerprint(const aula_media_backend *backend,
-                                               uint64_t *out_fingerprint) {
-  const aula_fixture_context *context;
-  if (backend == NULL || out_fingerprint == NULL || backend->vtable != &AULA_FIXTURE_VTABLE) {
-    return AULA_STATUS_INVALID_ARGUMENT;
-  }
-  context = (const aula_fixture_context *)backend->context;
-  if (context == NULL || context->opened == 0) return AULA_STATUS_STATE_ERROR;
-  *out_fingerprint = context->fingerprint;
   return AULA_STATUS_OK;
 }

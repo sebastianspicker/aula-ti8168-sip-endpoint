@@ -6,7 +6,7 @@ import json
 import socket
 import subprocess
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from typing import TextIO
@@ -68,14 +68,6 @@ def qmp_hmp(qmp: socket.socket, command: str) -> str:
     return response["return"]
 
 
-def listener(path: Path) -> socket.socket:
-    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-    server.bind(str(path))
-    server.listen(1)
-    server.settimeout(5)
-    return server
-
-
 def terminate_process(process: subprocess.Popen[str]) -> None:
     if process.poll() is not None:
         return
@@ -88,21 +80,69 @@ def terminate_process(process: subprocess.Popen[str]) -> None:
 
 
 def qtest_arguments(
-    qemu: Path, machine: str, qtest_path: Path, qmp_path: Path | None,
-    *, nic: str = "none",
+    qemu: Path, machine: str, qtest_fd: int, qmp_fd: int | None,
+    *, nic: str = "none", accel: str = "qtest",
 ) -> list[str]:
     arguments = [
-        str(qemu), "-machine", machine, "-accel", "qtest", "-display", "none",
-        "-serial", "none", "-nic", nic, "-qtest", f"unix:{qtest_path}",
+        str(qemu), "-machine", machine, "-accel", accel, "-display", "none",
+        "-serial", "none", "-nic", nic,
+        "-chardev", f"socket,fd={qtest_fd},id=qtest0", "-qtest", "chardev:qtest0",
     ]
-    if qmp_path is not None:
+    if qmp_fd is not None:
         arguments.extend(
             (
-                "-chardev", f"socket,path={qmp_path},id=qmp0",
+                "-chardev", f"socket,fd={qmp_fd},id=qmp0",
                 "-mon", "chardev=qmp0,mode=control",
             )
         )
     return arguments
+
+
+@contextmanager
+def qemu_process(
+    qemu: Path, machine: str, stderr_log: TextIO, *, qmp: bool,
+    nic: str = "none", accel: str = "qtest", extra: Sequence[str] = (),
+    pass_fds: Sequence[int] = (),
+) -> Iterator[tuple[subprocess.Popen[str], socket.socket, socket.socket | None]]:
+    """Start QEMU with its control channels on inherited socket pairs.
+
+    Nothing is bound in the filesystem, so this also works where bind() on a
+    Unix socket is refused.
+    """
+    pairs = [socket.socketpair() for _ in range(2 if qmp else 1)]
+    try:
+        child_fds = [child.fileno() for _, child in pairs]
+        process = subprocess.Popen(
+            qtest_arguments(
+                qemu, machine, child_fds[0], child_fds[1] if qmp else None,
+                nic=nic, accel=accel,
+            ) + list(extra),
+            pass_fds=(*child_fds, *pass_fds),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=stderr_log,
+            text=True,
+        )
+        try:
+            # Only QEMU may hold its ends, so that its exit reads as EOF here.
+            for _, child in pairs:
+                child.close()
+            for stream, _ in pairs:
+                stream.settimeout(5)
+            monitor = None
+            if qmp:
+                monitor = pairs[1][0]
+                json.loads(recv_line(monitor))
+                send_json(monitor, {"execute": "qmp_capabilities"})
+                if "return" not in qmp_response(monitor):
+                    raise RuntimeError("QMP setup failed")
+            yield process, pairs[0][0], monitor
+        finally:
+            terminate_process(process)
+    finally:
+        for stream, child in pairs:
+            stream.close()
+            child.close()
 
 
 def check_exit(
@@ -123,56 +163,23 @@ def check_exit(
 def qtest_pair(
     qemu: Path, machine: str, prefix: str, exit_label: str
 ) -> Iterator[tuple[socket.socket, socket.socket]]:
-    with tempfile.TemporaryDirectory(prefix=prefix) as temp_name:
-        qtest_path = Path(temp_name) / "qtest.sock"
-        qmp_path = Path(temp_name) / "qmp.sock"
-        with (
-            listener(qtest_path) as qtest_server,
-            listener(qmp_path) as qmp_server,
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr_log,
-        ):
-            process = subprocess.Popen(
-                qtest_arguments(qemu, machine, qtest_path, qmp_path),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_log,
-                text=True,
-            )
-            try:
-                with qtest_server.accept()[0] as qtest, qmp_server.accept()[0] as qmp:
-                    qtest.settimeout(5)
-                    qmp.settimeout(5)
-                    json.loads(recv_line(qmp))
-                    send_json(qmp, {"execute": "qmp_capabilities"})
-                    qmp_response(qmp)
-                    yield qtest, qmp
-                    send_json(qmp, {"execute": "quit"})
-                    qmp_response(qmp)
-                check_exit(process, exit_label, stderr_log)
-            finally:
-                terminate_process(process)
+    with (
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8", prefix=prefix) as stderr_log,
+        qemu_process(qemu, machine, stderr_log, qmp=True) as (process, qtest, qmp),
+    ):
+        assert qmp is not None
+        yield qtest, qmp
+        send_json(qmp, {"execute": "quit"})
+        qmp_response(qmp)
+        check_exit(process, exit_label, stderr_log)
 
 
 @contextmanager
 def qtest_only(
     qemu: Path, machine: str, prefix: str
 ) -> Iterator[socket.socket]:
-    with tempfile.TemporaryDirectory(prefix=prefix) as temp_name:
-        qtest_path = Path(temp_name) / "qtest.sock"
-        with (
-            listener(qtest_path) as qtest_server,
-            tempfile.TemporaryFile(mode="w+", encoding="utf-8") as stderr_log,
-        ):
-            process = subprocess.Popen(
-                qtest_arguments(qemu, machine, qtest_path, None),
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=stderr_log,
-                text=True,
-            )
-            try:
-                with qtest_server.accept()[0] as qtest:
-                    qtest.settimeout(5)
-                    yield qtest
-            finally:
-                terminate_process(process)
+    with (
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8", prefix=prefix) as stderr_log,
+        qemu_process(qemu, machine, stderr_log, qmp=False) as (_, qtest, _),
+    ):
+        yield qtest

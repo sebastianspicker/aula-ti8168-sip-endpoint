@@ -15,7 +15,6 @@ export function DeviceActivities({ compact = false }: { compact?: boolean }) {
     return <section className="room-activity" key={activity} aria-label={activity === 'recording' ? 'Recording activity' : 'Streaming activity'}>
       <div className="activity-heading"><h2>{activity === 'recording' ? 'Recording' : 'Streaming'}</h2><span>{error ? 'State unknown' : STATES[state] ?? 'State unknown'}</span></div>
       {(!compact || state === 'active' || state === 'paused') && <p>{state === 'active' || state === 'paused' ? 'Device controls are not yet available here. Use the existing device workflow to stop this activity.' : 'Device controls are not yet available in this console.'}</p>}
-      {error && !compact && <Notice tone="warning">Device state could not be verified.</Notice>}
     </section>
-  })}</>
+  })}{error && !compact && <Notice tone="warning">Device state could not be verified.</Notice>}</>
 }

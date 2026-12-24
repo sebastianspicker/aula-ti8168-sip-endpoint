@@ -169,6 +169,54 @@ static void test_valid_config_loads(void) {
   aula_config_destroy(config);
 }
 
+/* A small file: everything it leaves out has a default. */
+static aula_status load_text(const char *text) {
+  static char full[TEST_CONFIG_BYTES];
+  aula_config *config = NULL;
+  aula_status status;
+  int length = snprintf(full, sizeof(full), "[runtime]\nsettings_file = %s\n%s",
+                        test_settings_path, text);
+  if (length <= 0 || (size_t)length >= sizeof(full) || !write_config(full))
+    return AULA_STATUS_IO_ERROR;
+  status = aula_config_load_file(test_config_path, &config);
+  aula_config_destroy(config);
+  return status;
+}
+
+/* What the daemon cannot run with is refused here and not at its start. */
+static void test_ranges_match_the_daemon(void) {
+  static const char *const accepted[] = {
+      "log_summary_interval_seconds = 86400\n",
+      "[sip]\ntransaction_timeout_ms = 120000\n",
+      "[sip]\nmax_retransmissions = 10\n",
+      "[sip]\nenable_public_network = true\nuri = sip:room@127.0.0.1\n",
+      "[sip]\nenable_public_network = true\nuri = sip:room@127.0.0.1;transport=tcp\n",
+      "[media]\nlocal_rtp_port_min = 40000\nlocal_rtp_port_max = 40006\n",
+      "[media]\nvideo_source = clip.h264?a=b\n"};
+  static const char *const refused[] = {
+      "log_summary_interval_seconds = 86401\n",
+      "[sip]\ntransaction_timeout_ms = 120001\n",
+      "[sip]\nmax_retransmissions = 11\n",
+      "[sip]\nenable_public_network = true\nuri = sip:127.0.0.1\n",
+      "[media]\nlocal_rtp_port_min = 40000\nlocal_rtp_port_max = 40004\n",
+      "[sip]\nauth_username = a=b\n"};
+  char socket_config[TEST_PATH_BYTES + 256U];
+  size_t index;
+  for (index = 0U; index < sizeof(accepted) / sizeof(accepted[0]); ++index)
+    AULA_CHECK_STATUS(load_text(accepted[index]), AULA_STATUS_OK);
+  for (index = 0U; index < sizeof(refused) / sizeof(refused[0]); ++index)
+    AULA_CHECK(load_text(refused[index]) != AULA_STATUS_OK);
+  /* A Unix socket address holds little more than 100 bytes. */
+  (void)snprintf(socket_config, sizeof(socket_config),
+                 "[control]\nenable_local_control = true\ngateway_uid = 1000\n"
+                 "unix_socket_path = %s/%s\n", test_directory, "c.sock");
+  AULA_CHECK_STATUS(load_text(socket_config), AULA_STATUS_OK);
+  (void)snprintf(socket_config, sizeof(socket_config),
+                 "[control]\nenable_local_control = true\ngateway_uid = 1000\n"
+                 "unix_socket_path = %s/%0110d\n", test_directory, 0);
+  AULA_CHECK(load_text(socket_config) != AULA_STATUS_OK);
+}
+
 static void test_validator_matches_control_server_minimum(void) {
   /* The control server refuses requests below 8 bytes; --check-config must too. */
   static char text[TEST_CONFIG_BYTES];
@@ -361,6 +409,60 @@ static void test_control_or_parent_segment(void) {
   AULA_CHECK(aula_config_has_control_or_parent_segment("a\x7f") == 1);
 }
 
+/* The first group of settings that is refused, or "" for a valid file, after
+ * each "key = value" line in changes has replaced the template's line. */
+static const char *refused_setting(const char *const changes[], size_t count) {
+  static char text[TEST_CONFIG_BYTES];
+  static char changed[TEST_CONFIG_BYTES];
+  static aula_config_diagnostic diagnostic;
+  aula_config *config = NULL;
+  size_t index;
+  (void)snprintf(text, sizeof(text), config_template, "", test_pid_path,
+                 test_settings_path, "");
+  for (index = 0U; index < count; ++index) {
+    size_t key = strcspn(changes[index], "=") + 1U;
+    char *line = text;
+    while (line != NULL && strncmp(line, changes[index], key) != 0) {
+      line = strchr(line, '\n');
+      if (line != NULL) ++line;
+    }
+    if (line == NULL) return "no such line";
+    (void)snprintf(changed, sizeof(changed), "%.*s%s%s", (int)(line - text), text,
+                   changes[index], strchr(line, '\n'));
+    (void)memcpy(text, changed, sizeof(text));
+  }
+  if (!write_config(text)) return "not written";
+  (void)memset(&diagnostic, 0, sizeof(diagnostic));
+  if (aula_config_load_file_diagnosed(test_config_path, &config, &diagnostic) ==
+      AULA_STATUS_OK) {
+    aula_config_destroy(config);
+    return "";
+  }
+  return diagnostic.setting;
+}
+
+static void test_camera_needs_room_for_an_audio_frame(void) {
+  const char *changes[] = {
+      "backend = rtsp_native", "video_source = rtsp://127.0.0.1:554/stream",
+      "authorized_rtsp_ipv4 = 127.0.0.1", "audio_frame_bytes = 2048"};
+  AULA_CHECK(strcmp(refused_setting(changes, 4U), "") == 0);
+  changes[3] = "audio_frame_bytes = 160";
+  AULA_CHECK(strcmp(refused_setting(changes, 4U), "media.backend") == 0);
+}
+
+static void test_registrar_must_be_dialable(void) {
+  const char *changes[] = {
+      "profile = zoom_proxy", "uri = sip:room@example.com", "transport = tls",
+      "enable_tls = true", "enable_public_network = true",
+      "tls_ca_file = /nonexistent/ca.pem", "auth_username = room",
+      "auth_secret_file = /nonexistent/secret", "security = required",
+      "registrar_uri = sip:room@example.com:5061"};
+  /* The files are checked later than the addresses. */
+  AULA_CHECK(strcmp(refused_setting(changes, 10U), "[sip] network settings") != 0);
+  changes[9] = "registrar_uri = sip:example.com:5061";
+  AULA_CHECK(strcmp(refused_setting(changes, 10U), "[sip] network settings") == 0);
+}
+
 int main(void) {
   if (!make_directory()) {
     (void)fprintf(stderr, "test_config_parse: cannot create a test directory\n");
@@ -368,6 +470,7 @@ int main(void) {
   }
   test_valid_config_loads();
   test_loader_rejects_bad_syntax();
+  test_ranges_match_the_daemon();
   test_validator_matches_control_server_minimum();
   test_loader_enforces_size_limits();
   test_loader_refuses_unsafe_files();
@@ -375,6 +478,8 @@ int main(void) {
   test_ipv4_literal_parsing();
   test_ipv4_classification();
   test_control_or_parent_segment();
+  test_camera_needs_room_for_an_audio_frame();
+  test_registrar_must_be_dialable();
   remove_directory();
   return aula_test_result("test_config_parse");
 }

@@ -27,9 +27,12 @@ python3 lab/sip-peer/run_private_sip_peer.py --bind-address IPV4 \
   [--peer-initiated-hangup] [--signaling-only]
 ```
 
-It runs the peer for one bounded window, waits for the dialog (and, unless
-`--signaling-only`, bidirectional media) to complete, prints the evidence as
-JSON, and exits non-zero if the run did not complete.
+It runs the peer for one bounded window, waits for the dialog (and, only with
+`--require-bidirectional`, bidirectional media) to complete, prints the evidence
+as JSON, and exits non-zero if the run did not complete. Without
+`--require-bidirectional` a run with no media passes; `--signaling-only` requires
+that there is none. Media rejected in an acknowledged dialog makes the run
+incomplete; media outside one is only counted.
 
 ## Who uses it
 

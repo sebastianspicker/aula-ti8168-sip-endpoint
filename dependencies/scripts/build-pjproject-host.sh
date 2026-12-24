@@ -49,9 +49,21 @@ actual=$(shasum -a 256 "$archive" | awk '{print $1}')
 # Drop a bad cached download so the next run fetches it again.
 [ "$actual" = "$digest" ] || { rm -f "$archive"; fail "archive digest $actual does not match the pinned $digest"; }
 
-[ -d "$source_dir" ] || tar -xzf "$archive" -C "$build_root"
+# Extract aside and rename, so an interrupted extraction is never reused.
+if [ ! -d "$source_dir" ]; then
+    extract_dir=$(mktemp -d "$build_root/extract.XXXXXX")
+    tar -xzf "$archive" -C "$extract_dir"
+    [ -d "$extract_dir/pjproject-$commit/pjlib/build" ] || fail "archive did not contain pjproject-$commit"
+    mv "$extract_dir/pjproject-$commit" "$source_dir"
+    rmdir "$extract_dir"
+fi
 [ -d "$source_dir/pjlib/build" ] || fail "archive did not contain pjproject-$commit"
 sh "$script_dir/prepare-pjproject-signaling.sh" "$source_dir"
+# The makefiles do not see that older objects were built with other options.
+if find "$source_dir/pjsip" -name 'sip_transport_t*.o' \
+    ! -newer "$source_dir/pjlib/include/pj/config_site.h" | grep -q .; then
+    find "$source_dir/pjsip/src/pjsip" -name 'sip_*.c' -exec touch {} +
+fi
 
 # Signaling only: no PJSUA, audio or video devices, codecs, NAT traversal or
 # SRTP. TLS uses the host OpenSSL (OPENSSL_PREFIX overrides discovery).

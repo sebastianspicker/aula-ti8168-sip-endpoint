@@ -208,16 +208,32 @@ class Api:
         return data
 
 
+def report_outdated(name: str, error: Exception) -> None:
+    print(f"console launcher: .work/console-local/{name} is outdated ({error}); continuing without seeding. "
+          "To start fresh, stop the emulator and move account.json and credentials.json out of "
+          ".work/console-local.", file=sys.stderr, flush=True)
+
+
 def provision(api: Api, credentials: dict[str, Any], bootstrap: bool,
               ready: Callable[[], None] | None = None) -> None:
     if bootstrap:
         api.success("POST", "/auth/bootstrap", {key: credentials[key] for key in ("username", "password", "bootstrap_code")})
-    login = api.success("POST", "/auth/login", {key: credentials[key] for key in ("username", "password")})
+    try:
+        login = api.success("POST", "/auth/login", {key: credentials[key] for key in ("username", "password")})
+    except RuntimeError as error:
+        if bootstrap or " returned 401 " not in str(error):
+            raise
+        # Readiness and logout need this session, so there is nothing left to do.
+        report_outdated("credentials.json", error)
+        return
     api.csrf = login["csrf_token"]
-    directory = api.success("GET", "/directory")
-    if not any(entry.get("id") == "synthetic-room" for entry in directory["entries"]):
-        api.success("POST", "/directory", {"id": "synthetic-room", "name": "Synthetic room", "meeting_id": "123456789",
-                    "profile": "private_lab", "default_layout": "full_screen", "revision": directory["revision"]})
+    try:
+        directory = api.success("GET", "/directory")
+        if not any(entry.get("id") == "synthetic-room" for entry in directory["entries"]):
+            api.success("POST", "/directory", {"id": "synthetic-room", "name": "Synthetic room", "meeting_id": "123456789",
+                        "profile": "private_lab", "default_layout": "full_screen", "revision": directory["revision"]})
+    except RuntimeError as error:
+        report_outdated("account.json", error)
     if ready is None:
         api.success("GET", "/status")
         api.success("GET", "/device/status")
@@ -470,33 +486,41 @@ class Supervisor:
         finally:
             self.cleanup()
 
+    def signal_group(self, name: str, process: subprocess.Popen[bytes], number: int) -> bool:
+        """Signal one owned group; False means there is nothing left to wait for."""
+        try:
+            os.killpg(process.pid, number)
+        except ProcessLookupError:
+            return False
+        except PermissionError as error:
+            # macOS refuses signals to a group that only holds an exited leader.
+            if process.poll() is None:
+                print(f"console launcher: cannot signal {name} (process group {process.pid}): {error}",
+                      file=sys.stderr, flush=True)
+            return False
+        return True
+
     def cleanup(self) -> None:
-        groups = {process.pid for _name, process in self.children}
-        for group in groups:
-            try:
-                os.killpg(group, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+        groups = {process.pid: (name, process) for name, process in self.children}
+        pending = {group for group, child in groups.items() if self.signal_group(*child, signal.SIGTERM)}
         deadline = time.monotonic() + 4
-        pending = set(groups)
         while pending:
             for _name, process in self.children:
                 process.poll()  # Reap leaders before checking their group.
             for group in list(pending):
-                try:
-                    os.killpg(group, 0)
-                except ProcessLookupError:
+                if not self.signal_group(*groups[group], 0):
                     pending.remove(group)
             if not pending or time.monotonic() >= deadline:
                 break
             time.sleep(0.05)
         for group in pending:
+            self.signal_group(*groups[group], signal.SIGKILL)
+        for name, process in self.children:
             try:
-                os.killpg(group, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-        for _name, process in self.children:
-            process.wait(timeout=2)
+                process.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                print(f"console launcher: {name} (pid {process.pid}) is still running",
+                      file=sys.stderr, flush=True)
         if self.server is not None:
             self.server.close()
         for path, identity in self.owned.items():
@@ -580,6 +604,7 @@ def main() -> int:
     def stop_requested(_signal: int, _frame: object) -> None:
         supervisor.stopping = True
 
+    signal.signal(signal.SIGHUP, stop_requested)
     signal.signal(signal.SIGTERM, stop_requested)
     signal.signal(signal.SIGINT, stop_requested)
     return supervisor.start(args.no_build, args.open)

@@ -22,8 +22,8 @@ authorize a SIP destination or replace certificate verification.
 
 The example configuration is deliberately inert: `backend = fixture`, no URI,
 no credentials, loopback-only media addresses, `enable_public_network = false`,
-TLS disabled, and local control disabled. The current foreground loop
-deliberately performs no SIP, RTP, RTSP, or public-network action. A non-empty
+TLS disabled, and local control disabled. Without a SIP driver in the build,
+`--foreground` refuses to start; with one, this configuration places no call. A non-empty
 `sip.uri` is rejected unless `enable_public_network = true`; conversely,
 public-network enablement requires a non-empty `sip:` URI and a profile-valid
 configuration.
@@ -55,28 +55,34 @@ the documented network-scope and encryption checks.
 | Key | Default | Accepted values and constraints |
 | --- | --- | --- |
 | `runtime.foreground` | `true` | Must be `true`; `false` is rejected. |
-| `runtime.pid_file` | `/run/aula-sipd.pid` | Required absolute output path. No `..`, controls, or symlink target. Its parent must be a suitable existing directory. |
+| `runtime.pid_file` | `/run/aula-sipd.pid` | Accepted for older configurations; nothing uses it. |
+| `runtime.settings_file` | empty | Optional absolute path for the settings that the console saves. Its parent must exist and belong to root or the daemon's user. Saved settings take precedence over this file. Empty keeps them only until the next start. |
 | `runtime.log_sink` | `stderr` | `stderr` or `syslog`. |
 | `runtime.log_level` | `info` | `debug`, `info`, `notice`, `warning`, or `error`. |
-| `runtime.log_summary_interval_seconds` | `60` | Positive unsigned decimal integer. |
+| `runtime.log_summary_interval_seconds` | `60` | `1` through `86400`. |
 
 ## SIP
 
 | Key | Default | Accepted values and constraints |
 | --- | --- | --- |
-| `sip.profile` | `private_lab` | `zoom_direct`, `zoom_proxy`, or `private_lab`. It selects the typed dial/registration policy; it never permits an HTTP-supplied SIP URI. |
+| `sip.profile` | `private_lab` | `zoom_direct`, `zoom_proxy`, or `private_lab`. It selects the typed dial and registration policy; it never permits an HTTP-supplied SIP URI. |
 | `sip.uri` | empty | Empty while public networking is disabled. When enabled, starts with `sip:` and uses the parser's restricted URI character set. Treat its whole value as secret operational data. |
 | `sip.crc_address` | empty | Optional canonical public IPv4 address for an operator-approved regional connector. Requires `zoom_direct`, public networking, TLS and required SRTP. Routes initial CRC calls to TLS port 5061 while retaining `zoomcrc.com` for SIP and certificate verification. Empty uses normal DNS. Restart after changing it; remove this key before rollback to an older binary. |
-| `sip.registrar_uri` | empty | Empty for `zoom_direct` and `private_lab`. `zoom_proxy` requires a syntactically valid `sip:` registrar URI. The adapter resolves and authorizes it once, pins the numeric transport, retains the original hostname for TLS identity, and never accepts it from HTTP. |
+| `sip.registrar_uri` | empty | Empty for `zoom_direct` and `private_lab`. `zoom_proxy` requires a `sip:` URI with a user part. Its port defaults to 5061 with TLS. The adapter resolves and authorizes it once, pins the numeric transport, retains the original hostname for TLS identity, and never accepts it from HTTP. |
 | `sip.transport` | `udp` | `udp`, `tcp`, or `tls`. TLS must agree exactly with `sip.enable_tls`; the current exact pinned host build proves TLS 1.2/1.3 only against deterministic loopback fixtures. |
 | `sip.auth_username` | empty | Optional text. Treat as a credential identifier and do not publish it. |
 | `sip.auth_secret_file` | empty | Optional absolute regular file. It must be owned by the effective user, have one link, have a non-writable parent owned by root or that user, be non-empty and at most 64 KiB, and have no group or other permissions. In normal root operation, use `0600`. |
 | `sip.tls_ca_file` | empty | Optional absolute regular CA file. It is required for a TLS-shaped public `zoom_direct` or `zoom_proxy` configuration and is used as the server trust anchor. Supplying it does not authorize a live call. |
 | `sip.enable_tls` | `false` | Must exactly match `sip.transport = tls`. A public `zoom_direct` or `zoom_proxy` profile requires it. The adapter never falls back to TCP or UDP after TLS failure. |
 | `sip.enable_public_network` | `false` | `true` permits only a profile-valid syntactic configuration. It does not grant operator, account, meeting, firewall, private-lab, or Zoom authorization. A private-lab profile may use UDP or TCP; direct/proxy profiles require TLS-shaped configuration. |
-| `sip.transaction_timeout_ms` | `32000` | `1` through `300000`. |
-| `sip.max_retransmissions` | `6` | `0` through `32`. |
-| `sip.max_reconnect_attempts` | `3` | `0` through `32`. |
+| `sip.transaction_timeout_ms` | `32000` | `1` through `120000`. Without any answer over UDP, the call is offered again over TCP after half of this time. |
+| `sip.max_retransmissions` | `6` | `0` through `10`. UDP only. With `0` a call fails after half a second unless the peer has answered by then. |
+| `sip.max_reconnect_attempts` | `3` | `0` through `32`. The count starts again once a call has lasted 30 seconds. |
+
+With `zoom_proxy` the daemon registers and renews the registration. A failed
+attempt is repeated after 30 seconds, and the wait doubles up to ten minutes; the
+registrar's `Retry-After` takes precedence. Incoming `OPTIONS` requests from the
+pinned peer are answered with `200`.
 
 ## Media
 
@@ -96,12 +102,12 @@ the documented network-scope and encryption checks.
 | `media.rtsp_jitter_max_ms` | `120` | Unsigned decimal `1` through `2000`; copied to the native RTSP backend's bounded jitter policy. |
 | `media.rtsp_reconnect_limit` | `3` | Unsigned decimal `0` through `32`; copied to the native RTSP backend reconnect policy. |
 | `media.local_rtp_port_min` | `40000` | Even unsigned 16-bit port, at most `65532`. |
-| `media.local_rtp_port_max` | `40100` | Even unsigned 16-bit port, at least two greater than the minimum. |
+| `media.local_rtp_port_max` | `40100` | Even unsigned 16-bit port, at least six greater than the minimum: a re-INVITE needs its two port pairs while the call still holds two. |
 | `media.rtp_mtu` | `1200` | `256` through `limits.rtp_packet_bytes`. |
 | `media.aec_enabled` | `false` | Enables the compiled SpeexDSP AEC seam only; unavailable native support remains inactive. |
 | `media.aec_reference_delay_frames` | `0` | Fixed far-end delay in 20 ms frames, range `0` through `8`. |
 | `media.aec_delay_calibrated` | `false` | Set only after a measured live-path delay. Host or QEMU testing must leave this `false`. |
-| `media.video_queue_frames` | `8` | `1` through `128`. Compatibility name: the value is the maximum number of queued RTP packets, not video frames or H.264 access units. A complete H.264 access unit is rejected atomically when all of its packets and payload bytes do not fit. |
+| `media.video_queue_frames` | `128` | `1` through `128`. Compatibility name: the value is the maximum number of queued RTP packets, not video frames or H.264 access units. A complete H.264 access unit is rejected atomically when all of its packets and payload bytes do not fit. |
 | `media.audio_queue_frames` | `10` | `1` through `128`. Compatibility name: the value counts queued RTP packets. |
 
 RTP/RTCP ports are selected only through a retained media-session reservation.
@@ -177,7 +183,9 @@ audio unchanged and report inactive or underflow counters.
 ## Limits
 
 Limits are unsigned decimal values. They must be non-zero except where a
-different range is listed, and may only reduce the compiled ceiling.
+different range is listed, and may only reduce the compiled ceiling. A SIP
+message or a session description above its limit is refused without ending the
+running call.
 
 | Key | Default and maximum |
 | --- | --- |
@@ -185,8 +193,8 @@ different range is listed, and may only reduce the compiled ceiling.
 | `limits.sdp_bytes` | `8192` maximum `8192` |
 | `limits.rtp_packet_bytes` | `1500`, range `256` to `1500` |
 | `limits.video_access_unit_bytes` | `2097152` maximum `2097152` |
-| `limits.audio_frame_bytes` | `4096` maximum `4096` |
-| `limits.control_message_bytes` | `2048` maximum `2048` |
+| `limits.audio_frame_bytes` | `4096` maximum `4096`; at least `2048` with a camera backend |
+| `limits.control_message_bytes` | `2048`, range `8` to `2048` |
 | `limits.log_events_per_interval` | `120`, range `1` to `10000` |
 
 ## Secrets, diagnostics, and retained evidence
@@ -214,9 +222,8 @@ aula-sipd --check-config /path/to/aula-sipd.conf
 
 This reference does not claim that this command has passed on ARM hardware,
 against a live target, or against an authorized Zoom peer. The exact host
-pjproject build did pass its deterministic 13/13 suite, including real local
-UDP and authenticated TLS private-lab LSZ1 calls and authenticated
-`zoom_proxy` registration; that is not ARM,
+pjproject build runs `tests/pjsip/test_calls.py` against a scripted peer on
+loopback: calls, refusals, passwords, re-INVITEs and lost connections over UDP,
+TCP and TLS, and registration with a proxy (`make sipd-pjsip-test`). That is not ARM,
 trusted-device-certificate deployment, provider-issued proxy credentials, live
-SRTP, or Zoom acceptance. The exact host lane also passes strict protected SDP,
-re-INVITE, RTP, and SRTCP oracles with locked libsrtp 2.8.
+SRTP, or Zoom acceptance.

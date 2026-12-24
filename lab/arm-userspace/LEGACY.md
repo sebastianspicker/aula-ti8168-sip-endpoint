@@ -92,7 +92,7 @@ from silently choosing modern glibc headers or startup files. Selected
 `crt*.o` and libc/library paths must resolve into the reconstructed public
 sysroot. The private runtime is supplied only to QEMU and the static ABI gate.
 
-The reused ARM runner builds and executes the seven maintained C test
+The reused ARM runner builds and executes the maintained C test
 programs, the configuration diagnostic CTest, and the actual daemon's
 `--self-test` and `--fixture-call`. Every resulting ELF must also pass the
 existing `check-arm-abi.sh` against the supplied private runtime and its

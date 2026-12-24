@@ -2,12 +2,13 @@
 
 #include "gateway_internal.h"
 
+#include <errno.h>
 #include <openssl/crypto.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 
 enum gateway_prepare_result {
-  GATEWAY_PREPARE_FAILED = 0,
   GATEWAY_PREPARE_COMPLETE = 1,
   GATEWAY_PREPARE_CONTROL = 2
 };
@@ -190,35 +191,87 @@ static void finish_gateway_transaction(aula_gateway *gateway, gateway_transactio
       &transaction->plan, control_result, backend, response);
 }
 
+/* Waits at most one control timeout for the read lane of the daemon or the
+ * device companion, so that a hanging one does not queue every worker behind it. pthread_mutex_timedlock would do, but
+ * macOS has none. */
+static int acquire_read_lane(aula_gateway *gateway, int *busy) {
+  const uint64_t limit = gateway->config.control_timeout_milliseconds;
+  uint64_t started, now;
+  int acquired = 0;
+  if (!gateway_monotonic_milliseconds(&started) ||
+      pthread_mutex_lock(&gateway->read_control_mutex) != 0) return 0;
+  while (*busy) {
+    struct timespec deadline;
+    uint64_t nanoseconds;
+    int waited;
+    if (!gateway_monotonic_milliseconds(&now) || now - started >= limit ||
+        clock_gettime(CLOCK_REALTIME, &deadline) != 0) break;
+    nanoseconds = (uint64_t)deadline.tv_nsec + (limit - (now - started)) * UINT64_C(1000000);
+    deadline.tv_sec += (time_t)(nanoseconds / UINT64_C(1000000000));
+    deadline.tv_nsec = (long)(nanoseconds % UINT64_C(1000000000));
+    waited = pthread_cond_timedwait(&gateway->read_lane_free, &gateway->read_control_mutex,
+                                    &deadline);
+    if (waited != 0 && waited != ETIMEDOUT) break;
+  }
+  if (!*busy) {
+    *busy = 1;
+    acquired = 1;
+  }
+  (void)pthread_mutex_unlock(&gateway->read_control_mutex);
+  return acquired;
+}
+
+static int acquire_control_lane(aula_gateway *gateway, int mutation, int device) {
+  return mutation ? pthread_mutex_lock(&gateway->control_mutex) == 0 :
+      acquire_read_lane(gateway, &gateway->read_lane_busy[device]);
+}
+
+static void release_control_lane(aula_gateway *gateway, int mutation, int device) {
+  if (mutation) {
+    (void)pthread_mutex_unlock(&gateway->control_mutex);
+    return;
+  }
+  if (pthread_mutex_lock(&gateway->read_control_mutex) != 0) return;
+  gateway->read_lane_busy[device] = 0;
+  (void)pthread_cond_broadcast(&gateway->read_lane_free);
+  (void)pthread_mutex_unlock(&gateway->read_control_mutex);
+}
+
 static int execute_gateway_transaction(aula_gateway *gateway, gateway_transaction *transaction,
                                        aula_gateway_control_fn control, void *context,
                                        aula_gateway_response *response) {
-  char backend[1024] = {0};
+  char backend[GATEWAY_LSZ1_MAX_PAYLOAD + 1U] = {0};
   int control_result;
-  pthread_mutex_t *control_lane = (transaction->plan.flags & R_MUTATION) != 0U ?
-      &gateway->control_mutex : &gateway->read_control_mutex;
-  if (pthread_mutex_lock(control_lane) != 0) return 0;
+  const int mutation = (transaction->plan.flags & R_MUTATION) != 0U;
+  const int device = (transaction->plan.flags & R_DEVICE) != 0U;
+  if (!acquire_control_lane(gateway, mutation, device)) {
+    if (mutation || !gateway_state_lock(gateway)) return 0;
+    /* The read lane stayed busy: answer as for an unreachable service. */
+    finish_gateway_transaction(gateway, transaction, 0, backend, response);
+    gateway_state_unlock(gateway);
+    return 1;
+  }
   if (!gateway_state_lock(gateway)) {
-    (void)pthread_mutex_unlock(control_lane);
+    release_control_lane(gateway, mutation, device);
     return 0;
   }
   if (!revalidate_gateway_transaction(gateway, transaction, response)) {
     gateway_state_unlock(gateway);
-    (void)pthread_mutex_unlock(control_lane);
+    release_control_lane(gateway, mutation, device);
     return 1;
   }
   gateway_state_unlock(gateway);
-  control_result = (transaction->plan.flags & R_DEVICE) != 0U ?
+  control_result = device ?
       gateway_device_backend_reply(&gateway->config, transaction, backend, sizeof(backend)) :
       gateway_backend_control_reply(control, context, &transaction->plan, backend);
   if (!gateway_state_lock(gateway)) {
     OPENSSL_cleanse(backend, sizeof(backend));
-    (void)pthread_mutex_unlock(control_lane);
+    release_control_lane(gateway, mutation, device);
     return 0;
   }
   finish_gateway_transaction(gateway, transaction, control_result, backend, response);
   gateway_state_unlock(gateway);
-  (void)pthread_mutex_unlock(control_lane);
+  release_control_lane(gateway, mutation, device);
   OPENSSL_cleanse(backend, sizeof(backend));
   return 1;
 }
@@ -258,8 +311,7 @@ static int handle_request(aula_gateway *gateway, const aula_gateway_request *req
   }
   prepared = prepare_gateway_transaction(gateway, &transaction, response);
   gateway_state_unlock(gateway);
-  if (prepared == GATEWAY_PREPARE_FAILED) result = 0;
-  else if (prepared == GATEWAY_PREPARE_CONTROL)
+  if (prepared == GATEWAY_PREPARE_CONTROL)
     result = execute_gateway_transaction(gateway, &transaction, control, context, response);
 cleanup:
   OPENSSL_cleanse(&transaction, sizeof(transaction));

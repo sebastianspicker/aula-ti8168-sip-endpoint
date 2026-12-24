@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import socket
 import struct
@@ -19,14 +18,12 @@ from pathlib import Path
 
 from probe_support import (
     check_exit,
-    listener,
+    qemu_process,
     qmp_hmp,
     qmp_response,
-    qtest_arguments,
     qtest_command,
     recv_line,
     send_json,
-    terminate_process,
 )
 
 DDR_BASE = 0x80000000
@@ -37,33 +34,21 @@ GIB = 1 << 30
 @contextmanager
 def machine(qemu: Path, ram: str, properties: str = "", kernel: Path | None = None,
             *, execute: bool = False) -> Iterator[tuple[socket.socket, socket.socket]]:
-    with tempfile.TemporaryDirectory(prefix="aula-boot-probe-") as directory:
-        root = Path(directory)
-        qtest_path, qmp_path = root / "qtest.sock", root / "qmp.sock"
-        with listener(qtest_path) as qtest_server, listener(qmp_path) as qmp_server:
-            arguments = qtest_arguments(qemu, "ti8168-mediaboard" + properties, qtest_path, qmp_path)
-            arguments.extend(("-m", ram))
-            if execute:
-                arguments[arguments.index("qtest")] = "tcg"
-                arguments.append("-S")
-            if kernel is not None:
-                arguments.extend(("-kernel", str(kernel), "-append", "aula_boot_probe=1"))
-            with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as errors:
-                process = subprocess.Popen(arguments, stdin=subprocess.DEVNULL,
-                                           stdout=subprocess.DEVNULL, stderr=errors, text=True)
-                try:
-                    with qtest_server.accept()[0] as qtest, qmp_server.accept()[0] as qmp:
-                        qtest.settimeout(5)
-                        qmp.settimeout(5)
-                        json.loads(recv_line(qmp))
-                        send_json(qmp, {"execute": "qmp_capabilities"})
-                        qmp_response(qmp)
-                        yield qtest, qmp
-                        send_json(qmp, {"execute": "quit"})
-                        qmp_response(qmp)
-                    check_exit(process, "boot probe QEMU", errors)
-                finally:
-                    terminate_process(process)
+    extra = ["-m", ram]
+    if execute:
+        extra.append("-S")
+    if kernel is not None:
+        extra.extend(("-kernel", str(kernel), "-append", "aula_boot_probe=1"))
+    with (
+        tempfile.TemporaryFile(mode="w+", encoding="utf-8") as errors,
+        qemu_process(qemu, "ti8168-mediaboard" + properties, errors, qmp=True,
+                     accel="tcg" if execute else "qtest", extra=extra) as (process, qtest, qmp),
+    ):
+        assert qmp is not None
+        yield qtest, qmp
+        send_json(qmp, {"execute": "quit"})
+        qmp_response(qmp)
+        check_exit(process, "boot probe QEMU", errors)
 
 
 def read_word(qtest: socket.socket, address: int) -> int:
@@ -161,22 +146,24 @@ def check_boot(qemu: Path, directory: Path, ram: str, boot_start: int,
 
 
 def check_rejections(qemu: Path) -> None:
-    cases = [(ram, "") for ram in ("256M", "768M", "3G")]
-    cases.extend(("2G", properties) for properties in (
+    capacity = "requires 512 MiB, 1 GiB, or 2 GiB RAM"
+    window = "boot RAM must be a nonempty 4 KiB-aligned window"
+    cases = [(ram, "", capacity) for ram in ("256M", "768M", "3G")]
+    cases.extend(("2G", properties, window) for properties in (
         ",boot-ram-start=0x7ffff000,boot-ram-size=0x1000",
         ",boot-ram-start=0x100000000,boot-ram-size=0x1000",
         ",boot-ram-start=0xfffff000,boot-ram-size=0x2000",
         ",boot-ram-start=0x80000001,boot-ram-size=0x1000",
         ",boot-ram-size=0xffffffffffffffff",
         ",boot-ram-size=0x1001",
-        ",boot-machine-id=0x100000000",
     ))
-    for ram, properties in cases:
+    cases.append(("2G", ",boot-machine-id=0x100000000", "expects uint32_t"))
+    for ram, properties, message in cases:
         result = subprocess.run([str(qemu), "-machine", "ti8168-mediaboard" + properties,
                                  "-m", ram, "-accel", "qtest", "-display", "none",
                                  "-serial", "none", "-nic", "none"],
                                 check=False, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5)
-        if result.returncode == 0 or not result.stderr.strip():
+        if result.returncode != 1 or message not in result.stderr:
             raise RuntimeError(f"invalid boot/RAM configuration accepted: {ram}{properties}")
 
 

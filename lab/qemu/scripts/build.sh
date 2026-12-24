@@ -52,7 +52,10 @@ ensure_ninja
 if [ -f "$BUILD_DIR/config-host.mak" ]; then
     configured_source=$(sed -n 's/^SRC_PATH=//p' "$BUILD_DIR/config-host.mak")
     expected_source=$(CDPATH='' cd "$SOURCE_DIR" && pwd -P)
-    [ "$configured_source" = "$expected_source" ] || \
+    # configure records the path as spelled, which may lead through a symlink.
+    resolved_source=$(CDPATH='' cd "$configured_source" 2>/dev/null && pwd -P) || \
+        resolved_source=$configured_source
+    [ "$resolved_source" = "$expected_source" ] || \
         die "build directory belongs to $configured_source, expected $expected_source"
 fi
 

@@ -66,7 +66,6 @@ describe('projectMedia', () => {
       video_renderer: 'not rendering',
       audio_direction: 'Send and receive',
       video_direction: 'Send and receive',
-      hdmi: 'not reported',
       aec: 'uncalibrated'
     })
   })

@@ -1,25 +1,16 @@
 #include "aula_sipd/rtcp.h"
 
 #include "aula_sipd/platform.h"
-#include "feedback.h"
 
 #include <stdlib.h>
 #include <string.h>
 
 #define AULA_RTCP_CNAME_BYTES 256U
-#define AULA_RTCP_FEEDBACK_SSRC_SLOTS 8U
-
-typedef struct aula_rtcp_feedback_slot {
-  uint32_t media_ssrc;
-  uint64_t last_accepted_ns;
-} aula_rtcp_feedback_slot;
 
 struct aula_rtcp_reporter {
   aula_rtcp_reporter_config config;
   char cname[AULA_RTCP_CNAME_BYTES];
   aula_rtcp_reporter_state state;
-  aula_rtcp_feedback_slot feedback_slots[AULA_RTCP_FEEDBACK_SSRC_SLOTS];
-  size_t next_feedback_slot;
 };
 
 static int aula_rtcp_cname_is_valid(const char *cname) {
@@ -47,45 +38,6 @@ static aula_status aula_rtcp_reporter_is_due(const aula_rtcp_reporter *reporter,
   if (previous_report_ns != 0U && now_ns >= previous_report_ns &&
       now_ns - previous_report_ns < interval_ns) return AULA_STATUS_AGAIN;
   return AULA_STATUS_OK;
-}
-
-static int aula_rtcp_reporter_feedback_is_rate_limited(aula_rtcp_reporter *reporter,
-                                                        uint32_t media_ssrc) {
-  uint64_t now_ns;
-  uint64_t interval_ns;
-  aula_rtcp_feedback_slot *slot = NULL;
-  size_t index;
-  if (reporter->config.feedback_minimum_interval_ms == 0U) return 0;
-  if (aula_platform_monotonic_now(&now_ns) != AULA_STATUS_OK) return -1;
-  interval_ns = (uint64_t)reporter->config.feedback_minimum_interval_ms * UINT64_C(1000000);
-  for (index = 0U; index < AULA_RTCP_FEEDBACK_SSRC_SLOTS; ++index) {
-    if (reporter->feedback_slots[index].last_accepted_ns != 0U &&
-        reporter->feedback_slots[index].media_ssrc == media_ssrc) {
-      slot = &reporter->feedback_slots[index];
-      break;
-    }
-  }
-  if (slot == NULL) {
-    for (index = 0U; index < AULA_RTCP_FEEDBACK_SSRC_SLOTS; ++index) {
-      if (reporter->feedback_slots[index].last_accepted_ns == 0U) {
-        slot = &reporter->feedback_slots[index];
-        break;
-      }
-    }
-  }
-  if (slot == NULL) {
-    slot = &reporter->feedback_slots[reporter->next_feedback_slot];
-    reporter->next_feedback_slot = (reporter->next_feedback_slot + 1U) %
-                                   AULA_RTCP_FEEDBACK_SSRC_SLOTS;
-  }
-  if (slot->last_accepted_ns != 0U && now_ns >= slot->last_accepted_ns &&
-      now_ns - slot->last_accepted_ns < interval_ns) {
-    reporter->state.rate_limited_feedback++;
-    return 1;
-  }
-  slot->media_ssrc = media_ssrc;
-  slot->last_accepted_ns = now_ns;
-  return 0;
 }
 
 aula_status aula_rtcp_reporter_create(const aula_rtcp_reporter_config *config,
@@ -141,51 +93,6 @@ aula_status aula_rtcp_reporter_build_receiver_report(aula_rtcp_reporter *reporte
   return status;
 }
 
-typedef struct reporter_feedback_selection {
-  uint32_t target;
-  aula_rtcp_feedback *feedback;
-} reporter_feedback_selection;
-
-static void reporter_select_feedback(const aula_rtcp_feedback_event *event, void *context) {
-  reporter_feedback_selection *selection = (reporter_feedback_selection *)context;
-  aula_rtcp_feedback *feedback = selection->feedback;
-  if (event->kind != AULA_RTCP_FEEDBACK_PLI && event->kind != AULA_RTCP_FEEDBACK_FIR) return;
-  if (selection->target != 0U && selection->target != event->media_ssrc) return;
-  if (!feedback->request_pli && !feedback->request_fir) {
-    feedback->sender_ssrc = event->sender_ssrc;
-    feedback->media_ssrc = event->media_ssrc;
-  }
-  if (feedback->media_ssrc != event->media_ssrc || feedback->sender_ssrc != event->sender_ssrc) return;
-  if (event->kind == AULA_RTCP_FEEDBACK_PLI) feedback->request_pli = 1;
-  else feedback->request_fir = 1;
-}
-
-aula_status aula_rtcp_reporter_accept_feedback(aula_rtcp_reporter *reporter,
-                                                  aula_bytes input,
-                                                  aula_rtcp_feedback *out_feedback) {
-  aula_status status;
-  reporter_feedback_selection selection;
-  if (reporter == NULL || out_feedback == NULL) return AULA_STATUS_INVALID_ARGUMENT;
-  (void)memset(out_feedback, 0, sizeof(*out_feedback));
-  selection.target = reporter->config.feedback_media_ssrc;
-  selection.feedback = out_feedback;
-  status = aula_rtcp_visit_feedback(input, reporter_select_feedback, &selection);
-  if (status != AULA_STATUS_OK) return status;
-  if ((out_feedback->request_pli && !reporter->config.feedback_policy.accept_pli) ||
-      (out_feedback->request_fir && !reporter->config.feedback_policy.accept_fir) ||
-      (reporter->config.feedback_media_ssrc != 0U &&
-       out_feedback->media_ssrc != reporter->config.feedback_media_ssrc) ||
-      (!out_feedback->request_pli && !out_feedback->request_fir)) {
-    reporter->state.rejected_feedback++;
-    return AULA_STATUS_PERMISSION_DENIED;
-  }
-  status = aula_rtcp_reporter_feedback_is_rate_limited(reporter, out_feedback->media_ssrc);
-  if (status < 0) return AULA_STATUS_IO_ERROR;
-  if (status > 0) return AULA_STATUS_AGAIN;
-  reporter->state.accepted_feedback++;
-  return AULA_STATUS_OK;
-}
-
 aula_status aula_rtcp_reporter_build_bye(aula_rtcp_reporter *reporter,
                                            aula_mutable_bytes *output) {
   aula_status status;
@@ -194,16 +101,8 @@ aula_status aula_rtcp_reporter_build_bye(aula_rtcp_reporter *reporter,
   status = aula_rtcp_build_bye(reporter->state.local_ssrc, output);
   if (status == AULA_STATUS_OK) {
     reporter->state.bye_sent = 1;
-    aula_rtcp_reporter_record_time(&reporter->state.last_bye_ns);
   }
   return status;
-}
-
-aula_status aula_rtcp_reporter_get_state(const aula_rtcp_reporter *reporter,
-                                           aula_rtcp_reporter_state *out_state) {
-  if (reporter == NULL || out_state == NULL) return AULA_STATUS_INVALID_ARGUMENT;
-  *out_state = reporter->state;
-  return AULA_STATUS_OK;
 }
 
 void aula_rtcp_reporter_destroy(aula_rtcp_reporter *reporter) {

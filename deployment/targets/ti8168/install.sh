@@ -43,6 +43,7 @@ done
 case $payload in /*) ;; *) die 'payload must be an absolute path' ;; esac
 case $version in ''|.|..|*[!A-Za-z0-9._-]*) die 'version must contain only A-Z, a-z, 0-9, dot, underscore, or dash, and must not be dot or dot-dot' ;; esac
 case $manifest_sha in ''|*[!0-9a-f]*) die 'expected digest must be lowercase SHA-256' ;; esac
+case $version in .staging-*) die 'version must not look like a staging folder' ;; esac
 [ "${#manifest_sha}" = 64 ] || die 'expected digest must be SHA-256'
 case $payload in /dev/mtd*|*/evidence/firmware-analysis/*|*/archive/*|*/recovered/*|*/dump/*) die 'payload path is protected evidence' ;; esac
 
@@ -208,24 +209,28 @@ require_secure_file "$SCRIPT_DIR/transaction-records.sh"
 require_secure_path_chain "$payload"
 sh "$SCRIPT_DIR/verify-payload.sh" --payload "$payload" --manifest-sha256 "$manifest_sha" >/dev/null || die 'trusted payload verification failed after path preflight'
 
-payload_kb=$(du -sk "$payload" | awk 'NR == 1 { print $1 }')
-free_kb=$(df -k "$BASE" | awk 'NR == 2 { print $4 }')
-case $payload_kb:$free_kb in *[!0-9:]*|:*) die 'cannot determine persistent free space' ;; esac
-[ "$free_kb" -ge $((payload_kb + 2048)) ] || die 'insufficient persistent free space for payload plus rollback reserve'
-
 acquire_lock() {
     if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    [ -d "$LOCK" ] && [ ! -L "$LOCK" ] || die 'live operation lock is unsafe'
     # A crash between mkdir and the pid write leaves an empty lock; reclaim it once it is stale.
-    if [ -d "$LOCK" ] && [ ! -L "$LOCK" ] && [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] &&
-       [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
-        rmdir "$LOCK" 2>/dev/null || true
-        if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    if [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] && [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
+        rm -f "$LOCK"/stale.*
+        (set -C; printf '%s\n' "$$" > "$LOCK/pid") 2>/dev/null || die 'another live operation is active'
+        return
     fi
     [ -f "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] || die 'another live operation is active'
-    pid=$(cat "$LOCK/pid"); case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
+    pid=$(cat "$LOCK/pid") || die 'another live operation is active'
+    case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
     kill -0 "$pid" 2>/dev/null && die 'another live operation is active'
-    rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || die 'stale live operation lock cannot be recovered'
-    mkdir "$LOCK" || die 'cannot acquire live operation lock'; printf '%s\n' "$$" > "$LOCK/pid"
+    # The owner is dead. Only one of several contenders can rename its record;
+    # one that got the record of a new owner instead puts it back.
+    mv "$LOCK/pid" "$LOCK/stale.$$" 2>/dev/null || die 'another live operation is active'
+    if [ "$(cat "$LOCK/stale.$$")" != "$pid" ]; then
+        mv "$LOCK/stale.$$" "$LOCK/pid"
+        die 'another live operation is active'
+    fi
+    printf '%s\n' "$$" > "$LOCK/pid"
+    rm -f "$LOCK/stale.$$"
 }
 release_lock() { rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true; }
 live_helper_temporary=
@@ -234,6 +239,34 @@ remove_own_temporaries() {
     own_staging=$RELEASES/.staging-$version-$$; own_current=$BASE/.current-$version-$$
     if [ -d "$own_staging" ] && [ ! -L "$own_staging" ]; then rm -rf "$own_staging" || true; fi
     if [ -L "$own_current" ]; then rm -f "$own_current" || true; fi
+}
+# Under the lock, a staging folder of any other run belongs to one that died.
+remove_stale_staging() {
+    for stale in "$RELEASES"/.staging-*; do
+        [ -d "$stale" ] && [ ! -L "$stale" ] || continue
+        stale_name=${stale#"$RELEASES"/.staging-}
+        stale_version=${stale_name%-*} stale_pid=${stale_name##*-}
+        case $stale_version in ''|.|..|*[!A-Za-z0-9._-]*) continue ;; esac
+        case $stale_pid in ''|*[!0-9]*) continue ;; esac
+        [ "$stale_name" = "$stale_version-$stale_pid" ] || continue
+        # Earlier installers accepted such a name for a release.
+        ! grep -Fxq "release:${stale##*/}" "$JOURNAL" 2>/dev/null || continue
+        root_owned_not_writable "$stale" || die "stale staging folder is unsafe: $stale"
+        awk -v stale="$stale" '$5 == stale || index($5, stale "/") == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo &&
+            die "stale staging folder is mounted: $stale"
+        rm -rf "$stale"
+    done
+}
+require_free_space() {
+    # A release that an interrupted run has published is not copied again.
+    if [ -d "$RELEASES/$version" ] && [ ! -L "$RELEASES/$version" ]; then
+        payload_kb=0
+    else
+        payload_kb=$(du -sk "$payload" | awk 'NR == 1 { print $1 }')
+    fi
+    free_kb=$(df -k "$BASE" | awk 'NR == 2 { print $4 }')
+    case $payload_kb:$free_kb in *[!0-9:]*|:*) die 'cannot determine persistent free space' ;; esac
+    [ "$free_kb" -ge $((payload_kb + 2048)) ] || die 'insufficient persistent free space for payload plus rollback reserve'
 }
 cleanup_install() {
     [ -z "$live_helper_temporary" ] || rm -f "$live_helper_temporary" || true
@@ -251,6 +284,11 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 require_inert_install
+for unfinished in "$BASE/purge-transaction" "$BASE/remove-transaction"; do
+    [ ! -e "$unfinished" ] && [ ! -L "$unfinished" ] || die "a removal is unfinished; run remove.sh again with the same option: $unfinished"
+done
+remove_stale_staging
+require_free_space
 if [ -e "$JOURNAL" ] || [ -L "$JOURNAL" ]; then
     require_secure_file "$JOURNAL"
 else
@@ -259,6 +297,21 @@ fi
 
 record() {
     if ! grep -Fx "$1" "$JOURNAL" >/dev/null 2>&1; then printf '%s\n' "$1" >> "$JOURNAL"; durability_barrier; fi
+}
+# A run that stopped between a rename and its journal row leaves a file that
+# nothing records. It is ours if root owns it and it has the bytes of this run.
+adopt_file() {
+    require_secure_file "$1"
+    case $(grep -Fxc "file:$1" "$JOURNAL" || true) in
+        0) cmp -s "$2" "$1" || die "preexisting $3"; record "file:$1" ;;
+        1) ;;
+        *) die "preexisting $3" ;;
+    esac
+}
+sha256_file() {
+    if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1" | awk 'NR == 1 { print $1 }'
+    elif command -v shasum >/dev/null 2>&1; then shasum -a 256 "$1" | awk 'NR == 1 { print $1 }'
+    else die 'sha256sum or shasum is required'; fi
 }
 BOOTSTRAP_HELPER=$SCRIPT_DIR/bootstrap-transaction.sh
 require_secure_path_chain "$BOOTSTRAP_HELPER"
@@ -349,7 +402,7 @@ next_unused_id() {
     candidate=200
     while [ "$candidate" -le 65000 ]; do
         if ! awk -F: -v value="$candidate" '$3 == value || $4 == value { found = 1 } END { exit !found }' \
-            "$ROOT_PASSWD_SOURCE" "${GROUP_FILE:-$IDENTITY/group}" ${ROOT_PASSWD_TEMP:+"$ROOT_PASSWD_TEMP"}; then
+            "${PASSWD_BASE:-$ROOT_PASSWD_SOURCE}" "${GROUP_FILE:-$IDENTITY/group}" ${ROOT_PASSWD_TEMP:+"$ROOT_PASSWD_TEMP"}; then
             printf '%s\n' "$candidate"
             return
         fi
@@ -392,11 +445,13 @@ require_live_payload_layout() {
 }
 
 prepare_group_view() {
-    if mounted_from "$IDENTITY/group" /etc/group; then return; fi
+    # The row lets removal undo the mount, so every path that finds or makes it records it.
+    if mounted_from "$IDENTITY/group" /etc/group; then record "mount:/etc/group:$IDENTITY/group"; return; fi
     [ "$(mount_root_for_target /etc/group)" = none ] || die 'group bind mount is not owned by this profile'
     if grep -Fx "file:$IDENTITY/group" "$JOURNAL" >/dev/null 2>&1; then
         [ -f "$IDENTITY/group" ] && [ ! -L "$IDENTITY/group" ] || die 'saved group overlay is unsafe'
         mount -o bind "$IDENTITY/group" /etc/group || die 'cannot restore managed group bind mount'
+        record "mount:/etc/group:$IDENTITY/group"
         return
     fi
     # Unjournaled files are leftovers of a run that died before publishing; rebuild from the visible view.
@@ -433,32 +488,69 @@ prepare_group_view() {
     record "mount:/etc/group:$IDENTITY/group"
 }
 
+append_service_users() { append_user aula-web aula-web; append_user aula-gateway aula-gateway; append_user aula-sip aula-sip; }
+# Whether the source is the backup plus exactly the three accounts that this run would add.
+source_was_already_switched() {
+    root_owned_not_writable "$ROOT_SSH_BACKUP" && root_owned_not_writable "$ROOT_PASSWD_SOURCE" || return 1
+    ROOT_PASSWD_TEMP=$1 PASSWD_BASE=$ROOT_SSH_BACKUP
+    cp "$ROOT_SSH_BACKUP" "$ROOT_PASSWD_TEMP"
+    append_service_users
+    switched=1; cmp -s "$ROOT_PASSWD_TEMP" "$ROOT_PASSWD_SOURCE" || switched=0
+    rm -f "$ROOT_PASSWD_TEMP"
+    ROOT_PASSWD_TEMP='' PASSWD_BASE=''
+    [ "$switched" = 1 ]
+}
+record_root_ssh() {
+    record "root-ssh-passwd:$ROOT_PASSWD_SOURCE"
+    record "root-ssh-passwd-backup:$ROOT_SSH_BACKUP"
+    record "root-ssh-apply:$ROOT_SSH_APPLY"
+}
 install_service_users_into_root_ssh() {
-    if grep -Fx "root-ssh-passwd:$ROOT_PASSWD_SOURCE" "$JOURNAL" >/dev/null 2>&1; then return; fi
+    passwd_new=$ROOT_SSH_PROVISION/account-overlays/$ROOT_SSH_USER/.passwd.aula-ti8168-sip-endpoint.$$
+    [ ! -e "$passwd_new" ] && [ ! -L "$passwd_new" ] || die 'root-SSH passwd temporary path already exists'
+    if grep -Fx "root-ssh-passwd:$ROOT_PASSWD_SOURCE" "$JOURNAL" >/dev/null 2>&1; then
+        # A stop between the three rows leaves the first one alone, and removal needs them all.
+        if ! grep -Fx "root-ssh-passwd-backup:$ROOT_SSH_BACKUP" "$JOURNAL" >/dev/null 2>&1; then
+            require_secure_file "$ROOT_SSH_BACKUP"
+        fi
+        record_root_ssh
+        return
+    fi
     if [ -e "$ROOT_SSH_BACKUP" ] || [ -L "$ROOT_SSH_BACKUP" ]; then
-        # A run that died before journaling leaves a backup of the still-unchanged source; any other backup is foreign.
-        if [ ! -f "$ROOT_SSH_BACKUP" ] || [ -L "$ROOT_SSH_BACKUP" ] || ! cmp -s "$ROOT_SSH_BACKUP" "$ROOT_PASSWD_SOURCE"; then
+        # A run that died before journaling leaves a backup of the still-unchanged source, or
+        # of the source before the three accounts; any other backup is foreign.
+        [ -f "$ROOT_SSH_BACKUP" ] && [ ! -L "$ROOT_SSH_BACKUP" ] ||
             die 'root-SSH passwd backup already exists without journal ownership'
+        if ! cmp -s "$ROOT_SSH_BACKUP" "$ROOT_PASSWD_SOURCE"; then
+            source_was_already_switched "$passwd_new" ||
+                die 'root-SSH passwd backup already exists without journal ownership'
+            record_root_ssh
+            return
         fi
     else
         cp -p "$ROOT_PASSWD_SOURCE" "$ROOT_SSH_BACKUP"
     fi
     chmod 0600 "$ROOT_SSH_BACKUP"
-    ROOT_PASSWD_TEMP=$ROOT_SSH_PROVISION/account-overlays/$ROOT_SSH_USER/.passwd.aula-ti8168-sip-endpoint.$$
-    [ ! -e "$ROOT_PASSWD_TEMP" ] && [ ! -L "$ROOT_PASSWD_TEMP" ] || die 'root-SSH passwd temporary path already exists'
+    ROOT_PASSWD_TEMP=$passwd_new
     cp "$ROOT_PASSWD_SOURCE" "$ROOT_PASSWD_TEMP"
-    append_user aula-web aula-web; append_user aula-gateway aula-gateway; append_user aula-sip aula-sip
+    append_service_users
     chown 0:0 "$ROOT_PASSWD_TEMP"; chmod 0644 "$ROOT_PASSWD_TEMP"
     cmp -s "$ROOT_PASSWD_SOURCE" /etc/passwd || die 'root-SSH passwd bind view changed during update'
     # Ignore signals until the changed passwd source is journaled; otherwise no rerun can restore it.
     trap '' HUP INT TERM
     mv "$ROOT_PASSWD_TEMP" "$ROOT_PASSWD_SOURCE"
     require_secure_path_chain "$ROOT_SSH_APPLY"
-    "$ROOT_SSH_APPLY" || die 'managed root-SSH apply failed after passwd update'
-    cmp -s "$ROOT_PASSWD_SOURCE" /etc/passwd || die 'managed root-SSH apply did not activate updated passwd source'
-    record "root-ssh-passwd:$ROOT_PASSWD_SOURCE"
-    record "root-ssh-passwd-backup:$ROOT_SSH_BACKUP"
-    record "root-ssh-apply:$ROOT_SSH_APPLY"
+    if ! "$ROOT_SSH_APPLY" || ! cmp -s "$ROOT_PASSWD_SOURCE" /etc/passwd; then
+        # Put the previous source back, so that a rerun starts from a known state.
+        cp "$ROOT_SSH_BACKUP" "$ROOT_PASSWD_TEMP"
+        chown 0:0 "$ROOT_PASSWD_TEMP"; chmod 0644 "$ROOT_PASSWD_TEMP"
+        mv "$ROOT_PASSWD_TEMP" "$ROOT_PASSWD_SOURCE"
+        "$ROOT_SSH_APPLY" || true
+        cmp -s "$ROOT_SSH_BACKUP" /etc/passwd ||
+            die 'managed root-SSH apply failed after passwd update; the previous passwd source is back but not active yet'
+        die 'managed root-SSH apply failed after passwd update; the previous passwd view was restored'
+    fi
+    record_root_ssh
     trap 'exit 129' HUP
     trap 'exit 130' INT
     trap 'exit 143' TERM
@@ -475,8 +567,7 @@ id aula-web >/dev/null && id aula-gateway >/dev/null && id aula-sip >/dev/null |
 require_vendor_media_wait
 trust_verifier=$BASE/live-verify-payload.sh
 if [ -e "$trust_verifier" ] || [ -L "$trust_verifier" ]; then
-    require_secure_file "$trust_verifier"
-    [ "$(grep -Fxc "file:$trust_verifier" "$JOURNAL")" = 1 ] || die 'preexisting trusted verifier is not uniquely owned'
+    adopt_file "$trust_verifier" "$SCRIPT_DIR/verify-payload.sh" 'trusted verifier is not uniquely owned'
 fi
 if ! cmp -s "$SCRIPT_DIR/verify-payload.sh" "$trust_verifier"; then
     while IFS=: read -r trust_kind trust_release; do
@@ -494,32 +585,27 @@ if ! cmp -s "$SCRIPT_DIR/verify-payload.sh" "$trust_verifier"; then
 fi
 transaction_helper=$BASE/live-transaction-records.sh
 if [ -e "$transaction_helper" ] || [ -L "$transaction_helper" ]; then
-    require_secure_file "$transaction_helper"
-    grep -Fx "file:$transaction_helper" "$JOURNAL" >/dev/null 2>&1 || die 'preexisting transaction helper is not recorded as owned'
+    adopt_file "$transaction_helper" "$SCRIPT_DIR/transaction-records.sh" 'transaction helper is not recorded as owned'
 fi
 publish_live_helper "$SCRIPT_DIR/transaction-records.sh" "$transaction_helper" 0444 'transaction helper'
 if [ -e "$BASE/live-start.sh" ] || [ -L "$BASE/live-start.sh" ]; then
-    require_secure_file "$BASE/live-start.sh"
-    grep -Fx "file:$BASE/live-start.sh" "$JOURNAL" >/dev/null 2>&1 || die 'preexisting live starter is not recorded as owned'
+    adopt_file "$BASE/live-start.sh" "$SCRIPT_DIR/start.sh" 'live starter is not recorded as owned'
 fi
 publish_live_helper "$SCRIPT_DIR/start.sh" "$BASE/live-start.sh" 0555 'live starter'
 if [ -e "$BASE/live-autostart.sh" ] || [ -L "$BASE/live-autostart.sh" ]; then
-    require_secure_file "$BASE/live-autostart.sh"
-    grep -Fx "file:$BASE/live-autostart.sh" "$JOURNAL" >/dev/null 2>&1 || die 'preexisting live autostart wrapper is not recorded as owned'
+    adopt_file "$BASE/live-autostart.sh" "$SCRIPT_DIR/autostart.sh" 'live autostart wrapper is not recorded as owned'
 fi
 publish_live_helper "$SCRIPT_DIR/autostart.sh" "$BASE/live-autostart.sh" 0555 'live autostart wrapper'
 for helper in rollback remove; do
     destination=$BASE/live-$helper.sh
     if [ -e "$destination" ] || [ -L "$destination" ]; then
-        require_secure_file "$destination"
-        grep -Fx "file:$destination" "$JOURNAL" >/dev/null 2>&1 || die "preexisting live $helper helper is not recorded as owned"
+        adopt_file "$destination" "$SCRIPT_DIR/$helper.sh" "live $helper helper is not recorded as owned"
     fi
     publish_live_helper "$SCRIPT_DIR/$helper.sh" "$destination" 0555 "live $helper helper"
 done
 if [ -e "$MEDIA_GATE_RECORD" ] || [ -L "$MEDIA_GATE_RECORD" ]; then
     require_secure_file "$MEDIA_GATE_RECORD"
-    [ "$(cat "$MEDIA_GATE_RECORD")" = "$VENDOR_MEDIA_WAIT" ] || die 'preexisting media-ready gate record is unsafe'
-    grep -Fx "file:$MEDIA_GATE_RECORD" "$JOURNAL" >/dev/null 2>&1 || die 'preexisting media-ready gate record is not recorded as owned'
+    printf '%s\n' "$VENDOR_MEDIA_WAIT" | cmp -s - "$MEDIA_GATE_RECORD" || die 'preexisting media-ready gate record is unsafe'
 else
     temporary=$BASE/.media-ready-gate.$$
     printf '%s\n' "$VENDOR_MEDIA_WAIT" > "$temporary"
@@ -530,11 +616,17 @@ record "file:$MEDIA_GATE_RECORD"
 
 reconcile_bootstrap_transaction
 release=$RELEASES/$version
+root_owned_tree() {
+    LC_ALL=C ls -lnR "$1" | awk '/^[-d]/ && $3 != 0 { found = 1 } END { exit found }'
+}
 publish_release() {
     if [ -e "$release" ] || [ -L "$release" ]; then
-        # A crash between the publishing rename and its journal row leaves a release only the manifest digest can vouch for.
-        ! grep -Fx "release:$version" "$JOURNAL" >/dev/null 2>&1 || die "release already exists: $release"
-        [ -d "$release" ] && [ ! -L "$release" ] || die "release already exists: $release"
+        # A run that stopped before the activation leaves its release behind. Only
+        # the operator's manifest digest can vouch for it.
+        [ ! -L "$CURRENT" ] || [ "$(readlink "$CURRENT")" != "releases/$version" ] || die "release is already active: $release"
+        [ -d "$release" ] && [ ! -L "$release" ] && root_owned_tree "$release" || die "release already exists: $release"
+        recorded_digest=$(awk -F: -v version="$version" '$1 == "release-sha256" && $2 == version { print $3 }' "$JOURNAL")
+        case $recorded_digest in ''|"$manifest_sha") ;; *) die "release already exists with another digest: $release" ;; esac
         sh "$SCRIPT_DIR/verify-payload.sh" --payload "$release" --manifest-sha256 "$manifest_sha" >/dev/null || die "release already exists: $release"
     else
         staging=$RELEASES/.staging-$version-$$
@@ -551,6 +643,11 @@ publish_release() {
         mv "$staging" "$release"
     fi
     sh "$SCRIPT_DIR/verify-payload.sh" --payload "$release" --manifest-sha256 "$manifest_sha" >/dev/null || die 'trusted installed release verification failed'
+    if ! grep -Fxq "release:$version" "$JOURNAL" && [ -z "${recorded_digest:-}" ]; then
+        # Together: a release without its digest can be neither used nor removed.
+        printf 'release:%s\nrelease-sha256:%s:%s\n' "$version" "$version" "$manifest_sha" >> "$JOURNAL"
+        durability_barrier
+    fi
     record "release:$version"
     record "release-sha256:$version:$manifest_sha"
 }
@@ -572,15 +669,35 @@ chown aula-web:aula-web-gateway "$BASE/nginx"
 chmod 0700 "$BASE/nginx"
 chown root:aula-web-tls "$BASE/tls"
 chmod 0750 "$BASE/tls"
+# A purge deletes the file only with its digest. The rows come before the file: if
+# this run stops in between, the next one finds no file and writes both again.
+record_sip_config() {
+    journal_new=$(mktemp "$BASE/.live-owned-files.XXXXXX") || die 'cannot create journal temporary'
+    while IFS= read -r entry; do
+        case $entry in
+            "file:$BASE/aula-sipd.conf"|"sha256:$BASE/aula-sipd.conf:"*) ;;
+            *) printf '%s\n' "$entry" >> "$journal_new" ;;
+        esac
+    done < "$JOURNAL"
+    printf 'file:%s\nsha256:%s:%s\n' "$BASE/aula-sipd.conf" "$BASE/aula-sipd.conf" "$1" >> "$journal_new"
+    chown 0:0 "$journal_new"; chmod 0600 "$journal_new"
+    mv "$journal_new" "$JOURNAL" || die 'cannot atomically record the SIP configuration'
+    durability_barrier
+}
+sip_config_new=$BASE/.aula-sipd.conf.new
+rm -f "$sip_config_new"
 if [ ! -e "$BASE/aula-sipd.conf" ] && [ ! -L "$BASE/aula-sipd.conf" ]; then
     sed -e 's/^enable_local_control = false$/enable_local_control = true/' \
         -e 's#^settings_file = /var/lib/aula-sipd/settings.json$#settings_file = /run/aula-state/sip/settings.json#' \
         -e "s/^gateway_uid = [0-9][0-9]*$/gateway_uid = $gateway_uid/" \
-        "$release/etc/aula-ti8168-sip-endpoint/aula-sipd.conf.example" > "$BASE/.aula-sipd.conf.$$"
-    chown aula-sip "$BASE/.aula-sipd.conf.$$"
-    chmod 0600 "$BASE/.aula-sipd.conf.$$"
-    mv "$BASE/.aula-sipd.conf.$$" "$BASE/aula-sipd.conf"
-    record "file:$BASE/aula-sipd.conf"
+        "$release/etc/aula-ti8168-sip-endpoint/aula-sipd.conf.example" > "$sip_config_new"
+    chown aula-sip "$sip_config_new"
+    chmod 0600 "$sip_config_new"
+    sip_config_digest=$(sha256_file "$sip_config_new") || die 'cannot hash the SIP configuration'
+    [ "${#sip_config_digest}" -eq 64 ] || die 'cannot hash the SIP configuration'
+    record_sip_config "$sip_config_digest"
+    mv "$sip_config_new" "$BASE/aula-sipd.conf"
+    durability_barrier
 fi
 [ -f "$BASE/aula-sipd.conf" ] && [ ! -L "$BASE/aula-sipd.conf" ] || die 'SIP configuration is unsafe'
 require_configured_uid "$BASE/aula-sipd.conf" gateway_uid "$gateway_uid"
@@ -608,13 +725,15 @@ elif [ -e "$CURRENT" ]; then
 fi
 install_root_cron
 verify_installed_release "$version"
+# Before the link, so that no active release is left without its row.
+record "link:$CURRENT"
 ln -s "releases/$version" "$BASE/.current-$version-$$"
 if [ -n "$previous" ]; then
     "$release/bin/aula-atomic-replace" "$BASE/.current-$version-$$" "$CURRENT" || die 'atomic activation failed'
 else
     mv "$BASE/.current-$version-$$" "$CURRENT"
 fi
-record "link:$CURRENT"
+durability_barrier
 sh "$SCRIPT_DIR/verify-payload.sh" --payload "$release" --manifest-sha256 "$manifest_sha" >/dev/null || die 'active release changed during activation'
 
 if [ "$start" = 1 ]; then

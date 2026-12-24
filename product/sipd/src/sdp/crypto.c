@@ -117,13 +117,12 @@ static aula_status aula_sdp_parse_crypto_key(
   return aula_sdp_decode_srtp_key_salt(encoded, &srtp->material);
 }
 
-aula_status aula_sdp_parse_crypto(aula_sdp_stored_media *media, char *value) {
+static aula_status aula_sdp_parse_crypto_line(aula_sdp_stored_media *media,
+                                              char *value) {
   char *words[4];
   size_t count;
   uint16_t tag;
-  if (media == NULL || value == NULL ||
-      media->value.profile != AULA_SDP_MEDIA_PROFILE_RTP_SAVP ||
-      media->srtp.present || !aula_sdp_srtp_is_available() ||
+  if (media->srtp.present ||
       !aula_sdp_split_words(value, words, 4U, &count) || count != 3U ||
       words[0][0] == '0' || !aula_sdp_parse_u16(words[0], &tag) ||
       tag == 0U || tag > 255U ||
@@ -136,4 +135,17 @@ aula_status aula_sdp_parse_crypto(aula_sdp_stored_media *media, char *value) {
   media->srtp.present = 1;
   media->srtp.crypto_tag = (uint8_t)tag;
   return AULA_STATUS_OK;
+}
+
+/* An offer may list several suites (RFC 4568 5.1.1). The first line that we
+ * support is used; without one the offer fails its validation. */
+aula_status aula_sdp_parse_crypto(aula_sdp_stored_media *media, char *value,
+                                   int offered) {
+  aula_status status;
+  if (media == NULL || value == NULL ||
+      media->value.profile != AULA_SDP_MEDIA_PROFILE_RTP_SAVP ||
+      !aula_sdp_srtp_is_available()) return AULA_STATUS_INVALID_DATA;
+  if (offered != 0 && media->srtp.present) return AULA_STATUS_OK;
+  status = aula_sdp_parse_crypto_line(media, value);
+  return offered != 0 ? AULA_STATUS_OK : status;
 }

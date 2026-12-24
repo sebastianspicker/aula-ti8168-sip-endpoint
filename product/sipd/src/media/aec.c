@@ -50,6 +50,7 @@ static void aec_decode_s16le(aula_bytes input, int16_t *samples) {
   }
 }
 
+#if defined(AULA_SIPD_HAVE_NATIVE_AEC) && AULA_SIPD_HAVE_NATIVE_AEC
 static void aec_write_s16le(int16_t value, uint8_t *data) {
   uint16_t raw = (uint16_t)value;
   data[0] = (uint8_t)(raw & 0xffU);
@@ -63,6 +64,7 @@ static void aec_encode_s16le(const int16_t *samples, aula_mutable_bytes *output)
   }
   output->length = AULA_AEC_FRAME_BYTES;
 }
+#endif
 
 int aula_aec_native_available(void) {
 #if defined(AULA_SIPD_HAVE_NATIVE_AEC) && AULA_SIPD_HAVE_NATIVE_AEC
@@ -127,16 +129,6 @@ static void aec_consume_reference(aula_aec *aec) {
   aec->count--;
 }
 #endif
-
-aula_status aula_aec_copy_delayed_reference(const aula_aec *aec,
-                                              aula_mutable_bytes *out_frame) {
-  unsigned int slot;
-  if (aec == NULL || out_frame == NULL || out_frame->data == NULL ||
-      out_frame->capacity < AULA_AEC_FRAME_BYTES) return AULA_STATUS_INVALID_ARGUMENT;
-  if (!aec_reference_slot(aec, &slot)) return AULA_STATUS_AGAIN;
-  aec_encode_s16le(aec->reference[slot], out_frame);
-  return AULA_STATUS_OK;
-}
 
 aula_status aula_aec_process_near(aula_aec *aec, aula_bytes near,
                                     aula_mutable_bytes *output) {

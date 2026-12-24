@@ -24,6 +24,7 @@ struct aula_endpoint {
   aula_media_session *pending_media;
   int operator_audio_muted;
   int operator_video_disabled;
+  int video_was_encrypted;     /* earlier in this call; it may not come back in clear */
   aula_sdp_local_capabilities pending_reserved;
   aula_sdp_negotiated_session *staged_reinvite;
   aula_control_server *control;
@@ -42,6 +43,9 @@ struct aula_endpoint {
   uint64_t invite_deadline_ns;
   uint64_t retry_deadline_ns;
   uint64_t shutdown_deadline_ns;
+  uint64_t stable_deadline_ns;   /* the call has lasted, so redials count anew */
+  uint64_t close_deadline_ns;    /* end of the wait for a last answer */
+  uint64_t reinvite_deadline_ns; /* end of the wait for an ACK */
   uint64_t poll_late_count;
   uint64_t poll_max_lateness_ns;
   char source_h264_profile_level_id[7];
@@ -115,6 +119,20 @@ aula_status endpoint_prepare_offer(aula_endpoint *endpoint,
                                     aula_mutable_bytes *serialized);
 void endpoint_retry(aula_endpoint *endpoint, uint32_t retry_after_seconds);
 void endpoint_media_failure(aula_endpoint *endpoint);
+/* Between calls: nothing is dialled, in progress or waiting to be redialled. */
+int endpoint_is_quiet(const aula_endpoint *endpoint);
+/* Releases everything a call holds and applies its last event. */
+aula_status endpoint_finish_call(aula_endpoint *endpoint, aula_call_event event);
+/* For keys and passwords: the compiler may drop a memset() of memory that is
+ * not read again. */
+void endpoint_secure_zero(void *memory, size_t length);
+/* The exchange with the peer has ended or broken off: completes a hang-up,
+ * otherwise schedules the redial. */
+aula_status endpoint_lose_call(aula_endpoint *endpoint);
+/* Keeps the dialog until the peer has answered, but not forever. */
+void endpoint_await_close(aula_endpoint *endpoint);
+/* A deadline after the given number of seconds, or 0 without a clock. */
+uint64_t endpoint_deadline_in(uint64_t seconds);
 aula_status endpoint_stage_reinvite(aula_endpoint *endpoint,
                                      const aula_sip_event *event);
 void endpoint_sip_event(void *context, const aula_sip_event *event);

@@ -6,6 +6,7 @@
 
 #include "adapter_internal.h"
 #include "crc_route.h"
+#include "aula_sipd/log.h"
 #include "aula_sipd/platform.h"
 #include "pjsip_readiness.h"
 #include "resolver_internal.h"
@@ -34,19 +35,12 @@ static int pjsip_profile_is_valid(aula_zoom_profile profile) {
          profile <= AULA_ZOOM_PROFILE_PRIVATE_LAB;
 }
 
-static int pjsip_registrar_is_safe(const char *value) {
-  aula_sip_dial_target target;
-  return value != NULL && strstr(value, "http") == NULL &&
-         aula_sip_parse_dial_target(value, &target) == AULA_STATUS_OK;
-}
-
 /* Keep the private native adapter in independently reviewable units while
  * retaining one translation unit: no PJLIB/PJSIP object crosses sip.h. */
 #if defined(AULA_SIPD_HAVE_PJSIP) && AULA_SIPD_HAVE_PJSIP
 #include "pjsip_callbacks.inc"
 #include "pjsip_transport.inc"
 #include "pjsip_actions.inc"
-#include "pjsip_events.inc"
 #endif
 
 #if !defined(AULA_SIPD_HAVE_PJSIP) || !AULA_SIPD_HAVE_PJSIP
@@ -65,7 +59,7 @@ static aula_status pjsip_validate_proxy_options(
   if (options->profile != AULA_ZOOM_PROFILE_PROXY_REGISTRATION)
     return options->registrar_uri == NULL ? AULA_STATUS_OK :
                                             AULA_STATUS_INVALID_ARGUMENT;
-  if (!pjsip_registrar_is_safe(options->registrar_uri) ||
+  if (!aula_sip_registrar_uri_is_valid(options->registrar_uri) ||
       /* Flawfinder: ignore - argument NUL-terminated */
       strlen(options->registrar_uri) >= sizeof(pjsip_context.registrar_uri))
     return AULA_STATUS_INVALID_DATA;
@@ -155,16 +149,6 @@ aula_status aula_pjsip_driver_configure(
     const aula_pjsip_driver_options *options,
     aula_sip_driver_config *out_config) {
   return aula_pjsip_driver_configure_route(options, NULL, out_config);
-}
-
-aula_status aula_pjsip_driver_create(
-    const aula_pjsip_driver_options *options, aula_sip_driver **out_driver) {
-  aula_sip_driver_config config;
-  aula_status status;
-  if (out_driver == NULL || *out_driver != NULL) return AULA_STATUS_INVALID_ARGUMENT;
-  status = aula_pjsip_driver_configure(options, &config);
-  if (status != AULA_STATUS_OK) return status;
-  return aula_sip_driver_create(&config, out_driver);
 }
 
 int aula_pjsip_driver_is_available(void) {

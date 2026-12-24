@@ -135,6 +135,7 @@ aula_status aula_rtp_retransmit_drain(aula_rtp_session *session,
     retransmit_entry *entry = &cache->entries[cache->cursor];
     aula_status status;
     cache->cursor = (cache->cursor + 1U) % RETRANSMIT_SLOTS;
+    if (entry->length == 0U) continue;
     if (!entry_is_current(session, entry, now_ns)) {
       (void)memset(entry, 0, sizeof(*entry));
       continue;

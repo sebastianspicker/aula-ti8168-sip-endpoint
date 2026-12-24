@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SKIP_PARTS = frozenset({
-    ".work", "BUILD", "__pycache__", "node_modules", ".pytest_cache",
+    ".work", "BUILD", "__pycache__", "node_modules", ".pytest_cache", ".DS_Store",
 })
 SOURCE_ROOTS = tuple(ROOT / name for name in (
     "Makefile", "deployment", "docs", "lab", "product", "tooling", "dependencies",

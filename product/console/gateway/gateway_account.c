@@ -147,7 +147,13 @@ void aula_gateway_init(aula_gateway *gateway, const aula_gateway_config *config)
     (void)pthread_mutex_destroy(&gateway->state_mutex);
     return;
   }
+  if (pthread_cond_init(&gateway->read_lane_free, NULL) != 0) {
+    (void)pthread_mutex_destroy(&gateway->read_control_mutex);
+    (void)pthread_mutex_destroy(&gateway->state_mutex);
+    return;
+  }
   if (pthread_mutex_init(&gateway->control_mutex, NULL) != 0) {
+    (void)pthread_cond_destroy(&gateway->read_lane_free);
     (void)pthread_mutex_destroy(&gateway->read_control_mutex);
     (void)pthread_mutex_destroy(&gateway->state_mutex);
     return;
@@ -504,6 +510,36 @@ static int reference_name_character_is_safe(unsigned char character) {
       character != '@' && character != '%' && character != '\\';
 }
 
+/* Characters between the letters that show nothing, a blank or only change the
+ * direction or the look of others. The web console has the same list. */
+static int reference_name_point_is_invisible(unsigned int point) {
+  static const struct {
+    unsigned short first, last;
+  } ranges[] = {{0x034fU, 0x034fU}, {0x0600U, 0x0605U}, {0x061cU, 0x061cU}, {0x06ddU, 0x06ddU},
+                {0x070fU, 0x070fU}, {0x0890U, 0x0891U}, {0x08e2U, 0x08e2U}, {0x115fU, 0x1160U},
+                {0x1680U, 0x1680U}, {0x17b4U, 0x17b5U}, {0x180bU, 0x180fU}, {0x3000U, 0x3000U},
+                {0x3164U, 0x3164U}};
+  size_t index;
+  for (index = 0U; index < sizeof(ranges) / sizeof(ranges[0]); ++index)
+    if (point >= ranges[index].first && point <= ranges[index].last) return 1;
+  return 0;
+}
+
+/* The length of the character at `value`, or 0 if it may not be used. Beyond
+ * ASCII these are the letters from U+00C0 to U+1FFF and U+2C00 to U+D7FF. */
+static size_t reference_name_character_length(const char *value) {
+  const unsigned char *byte = (const unsigned char *)value;
+  unsigned int point;
+  if (byte[0] < 0x80U) return reference_name_character_is_safe(byte[0]) ? 1U : 0U;
+  if ((byte[1] & 0xc0U) != 0x80U) return 0U;
+  if (byte[0] >= 0xc3U && byte[0] <= 0xdfU)
+    return reference_name_point_is_invisible(((byte[0] & 0x1fU) << 6U) | (byte[1] & 0x3fU)) ? 0U : 2U;
+  if ((byte[0] & 0xf0U) != 0xe0U || (byte[2] & 0xc0U) != 0x80U) return 0U;
+  point = ((byte[0] & 0x0fU) << 12U) | ((byte[1] & 0x3fU) << 6U) | (byte[2] & 0x3fU);
+  if (reference_name_point_is_invisible(point)) return 0U;
+  return (point >= 0x800U && point <= 0x1fffU) || (point >= 0x2c00U && point <= 0xd7ffU) ? 3U : 0U;
+}
+
 static int reference_name_has_sip_scheme(const char *value, size_t index, size_t length) {
   return index + 3U < length && tolower((unsigned char)value[index]) == 's' &&
       tolower((unsigned char)value[index + 1U]) == 'i' &&
@@ -517,9 +553,10 @@ int gateway_safe_reference_name(const char *value) {
   if (value == NULL || value[0] == '\0' || strlen(value) > 64U) return 0;
   /* Flawfinder: ignore - argument NUL-terminated */
   length = strlen(value);
-  for (index = 0U; value[index] != '\0'; ++index) {
-    if (!reference_name_character_is_safe((unsigned char)value[index]) ||
-        reference_name_has_sip_scheme(value, index, length)) return 0;
+  for (index = 0U; index < length;) {
+    size_t step = reference_name_character_length(value + index);
+    if (step == 0U || reference_name_has_sip_scheme(value, index, length)) return 0;
+    index += step;
   }
   return 1;
 }

@@ -1,4 +1,5 @@
 #include "sdp_internal.h"
+#include "../media/h264_profile_private.h"
 
 #include <ctype.h>
 #include <stdio.h>
@@ -196,6 +197,55 @@ static aula_status aula_sdp_copy_selected_codec(aula_sdp_stored_media *target,
   return AULA_STATUS_UNSUPPORTED;
 }
 
+/* Reads the profile of an H.264 format our decoder can take. */
+static int aula_sdp_h264_profile_of(const char *fmtp,
+                                     aula_sdp_h264_evidence *evidence) {
+  (void)memset(evidence, 0, sizeof(*evidence));
+  return aula_sdp_copy_h264_evidence(evidence, fmtp) == AULA_STATUS_OK &&
+      aula_h264_profile_level_id_valid(evidence->profile_level_id);
+}
+
+/* Takes the first offered H.264 format that we can use.  The answer describes
+ * our own stream, never the peer's. */
+static aula_status aula_sdp_select_video(aula_sdp_stored_media *target,
+    const aula_sdp_stored_media *offer, const char *own_parameters) {
+  aula_sdp_h264_evidence own;
+  size_t index;
+  if (own_parameters != NULL && (!aula_sdp_valid_text(own_parameters) ||
+      !aula_sdp_h264_profile_of(own_parameters, &own)))
+    return AULA_STATUS_INVALID_ARGUMENT;
+  for (index = 0U; index < offer->value.codec_count; ++index) {
+    const aula_sdp_codec *codec = &offer->codecs[index];
+    aula_sdp_h264_evidence offered;
+    aula_status status;
+    char *fmtp;
+    int written;
+    if (codec->kind != AULA_SDP_CODEC_H264 ||
+        !aula_sdp_h264_profile_of(codec->format_parameters, &offered) ||
+        (own_parameters != NULL && !aula_h264_profile_level_id_compatible(
+            own.profile_level_id, offered.profile_level_id))) continue;
+    status = aula_sdp_add_codec(target, codec->kind, codec->payload_type,
+                                 codec->clock_rate, codec->channels);
+    if (status != AULA_STATUS_OK) return status;
+    fmtp = target->fmtp[target->value.codec_count - 1U];
+    written = own_parameters != NULL ?
+        snprintf(fmtp, AULA_SDP_MAX_FMTP_BYTES, "%s", own_parameters) :
+        snprintf(fmtp, AULA_SDP_MAX_FMTP_BYTES,
+                 "packetization-mode=1;profile-level-id=%s",
+                 offered.profile_level_id);
+    return written > 0 && (size_t)written < AULA_SDP_MAX_FMTP_BYTES ?
+        AULA_STATUS_OK : AULA_STATUS_INVALID_ARGUMENT;
+  }
+  return AULA_STATUS_UNSUPPORTED;
+}
+
+static void aula_sdp_copy_sections(aula_sdp_session *answer,
+                                    const aula_sdp_session *offer) {
+  /* nosemgrep */ /* Flawfinder: ignore - fixed size */
+  (void)memcpy(answer->sections, offer->sections, sizeof(answer->sections));
+  answer->section_count = offer->section_count;
+}
+
 static void aula_sdp_copy_transport(aula_sdp_stored_media *target,
                                      const aula_sdp_stored_media *source) {
   target->present = 1;
@@ -207,59 +257,6 @@ static void aula_sdp_copy_transport(aula_sdp_stored_media *target,
   target->value.direction = aula_sdp_answer_direction(source->value.direction);
   target->value.codecs = target->codecs;
   target->value.codec_count = 0U;
-}
-
-aula_status aula_sdp_select_answer(const aula_sdp_session *offer,
-                                     aula_sdp_session **out_answer) {
-  aula_sdp_session *answer;
-  aula_status status;
-  if (offer == NULL || out_answer == NULL) {
-    return AULA_STATUS_INVALID_ARGUMENT;
-  }
-  *out_answer = NULL;
-  status = aula_sdp_validate_media(&offer->video, 1);
-  if (status != AULA_STATUS_OK) {
-    return status;
-  }
-  status = aula_sdp_validate_media(&offer->audio, 0);
-  if (status != AULA_STATUS_OK) {
-    return status;
-  }
-  if (offer->video.value.profile == AULA_SDP_MEDIA_PROFILE_RTP_SAVP ||
-      offer->audio.value.profile == AULA_SDP_MEDIA_PROFILE_RTP_SAVP) {
-    return AULA_STATUS_UNSUPPORTED;
-  }
-  answer = (aula_sdp_session *)calloc(1U, sizeof(*answer));
-  if (answer == NULL) {
-    return AULA_STATUS_INTERNAL_ERROR;
-  }
-  /* nosemgrep - length bounded */
-  (void)memcpy(answer->connection_address, offer->connection_address,
-               sizeof(answer->connection_address));
-  answer->remote_target_authorizer = offer->remote_target_authorizer;
-  answer->remote_target_context = offer->remote_target_context;
-  aula_sdp_copy_transport(&answer->video, &offer->video);
-  aula_sdp_copy_transport(&answer->audio, &offer->audio);
-  status = aula_sdp_copy_selected_codec(&answer->video, &offer->video, AULA_SDP_CODEC_H264);
-  if (status == AULA_STATUS_OK) {
-    if (aula_sdp_media_has_kind(&offer->audio, AULA_SDP_CODEC_PCMU)) {
-      status = aula_sdp_copy_selected_codec(&answer->audio, &offer->audio, AULA_SDP_CODEC_PCMU);
-    } else {
-      status = aula_sdp_copy_selected_codec(&answer->audio, &offer->audio, AULA_SDP_CODEC_PCMA);
-    }
-  }
-  if (status == AULA_STATUS_OK &&
-      aula_sdp_media_has_kind(&offer->audio,
-                               AULA_SDP_CODEC_TELEPHONE_EVENT)) {
-    status = aula_sdp_copy_selected_codec(&answer->audio, &offer->audio,
-                                           AULA_SDP_CODEC_TELEPHONE_EVENT);
-  }
-  if (status != AULA_STATUS_OK) {
-    aula_sdp_session_destroy(answer);
-    return status;
-  }
-  *out_answer = answer;
-  return AULA_STATUS_OK;
 }
 
 static aula_status aula_sdp_copy_policy_codec(aula_sdp_stored_media *target,
@@ -320,8 +317,9 @@ static aula_status aula_sdp_select_policy_audio(aula_sdp_stored_media *target,
 static aula_status aula_sdp_select_policy_codecs(aula_sdp_session *answer,
                                                     const aula_sdp_session *offer,
                                                     const aula_sdp_answer_policy *policy) {
-  aula_status status = aula_sdp_copy_policy_codec(&answer->video, &offer->video,
-                                                     AULA_SDP_CODEC_H264, 1);
+  aula_status status = offer->video_off ? AULA_STATUS_OK :
+      aula_sdp_select_video(&answer->video, &offer->video,
+                             policy->video_format_parameters);
   if (status == AULA_STATUS_OK) status = aula_sdp_select_policy_audio(&answer->audio,
       &offer->audio, policy);
   if (status == AULA_STATUS_OK && policy->allow_telephone_event &&
@@ -334,14 +332,15 @@ static aula_status aula_sdp_select_policy_codecs(aula_sdp_session *answer,
 
 static aula_status aula_sdp_validate_policy_offer(
     const aula_sdp_session *offer, const aula_sdp_answer_policy *policy) {
-  aula_status status;
-  status = aula_sdp_validate_media(&offer->video, 1);
+  aula_status status = offer->video_off ? AULA_STATUS_OK :
+      aula_sdp_validate_offer_media(&offer->video, 1);
   if (status != AULA_STATUS_OK) return status;
   status = aula_sdp_validate_media(&offer->audio, 0);
   if (status != AULA_STATUS_OK) return status;
   if (!policy->allow_h264_packetization_mode_1) return AULA_STATUS_UNSUPPORTED;
-  if (!aula_sdp_answer_direction_is_compatible(offer->video.value.direction,
-                                                policy->video_direction) ||
+  if ((!offer->video_off &&
+       !aula_sdp_answer_direction_is_compatible(offer->video.value.direction,
+                                                 policy->video_direction)) ||
       !aula_sdp_answer_direction_is_compatible(offer->audio.value.direction,
                                                 policy->audio_direction))
     return AULA_STATUS_UNSUPPORTED;
@@ -358,9 +357,13 @@ static aula_sdp_session *aula_sdp_create_policy_answer(
                strlen(policy->local_address) + 1U);
   answer->remote_target_authorizer = policy->remote_target_authorizer;
   answer->remote_target_context = policy->remote_target_context;
-  aula_sdp_copy_transport(&answer->video, &offer->video);
+  aula_sdp_copy_sections(answer, offer);
+  answer->video_off = offer->video_off;
+  if (!offer->video_off) {
+    aula_sdp_copy_transport(&answer->video, &offer->video);
+    aula_sdp_apply_policy_media(&answer->video, &policy->video_ports, policy->video_direction);
+  }
   aula_sdp_copy_transport(&answer->audio, &offer->audio);
-  aula_sdp_apply_policy_media(&answer->video, &policy->video_ports, policy->video_direction);
   aula_sdp_apply_policy_media(&answer->audio, &policy->audio_ports, policy->audio_direction);
   return answer;
 }
@@ -369,13 +372,22 @@ static aula_status aula_sdp_complete_policy_answer(
     aula_sdp_session *answer, const aula_sdp_session *offer,
     const aula_sdp_answer_policy *policy, const aula_sdp_srtp_policy *video_srtp,
     const aula_sdp_srtp_policy *audio_srtp) {
-  aula_status status = aula_sdp_apply_policy_srtp(&answer->video, &offer->video,
-                                                     video_srtp);
+  aula_status status = offer->video_off ? AULA_STATUS_OK :
+      aula_sdp_apply_policy_srtp(&answer->video, &offer->video, video_srtp);
   if (status == AULA_STATUS_OK)
     status = aula_sdp_apply_policy_srtp(&answer->audio, &offer->audio, audio_srtp);
   if (status == AULA_STATUS_OK)
     status = aula_sdp_select_policy_codecs(answer, offer, policy);
-  if (status == AULA_STATUS_OK) status = aula_sdp_validate_media(&answer->video, 1);
+  if (status == AULA_STATUS_OK && !offer->video_off) {
+    /* Offer back what the peer listed and we support. */
+    uint8_t payload = answer->video.codecs[0].payload_type;
+    answer->video.feedback_payload[payload] = (uint8_t)(
+        aula_sdp_media_feedback(&offer->video, payload) &
+        (AULA_SDP_FEEDBACK_NACK | AULA_SDP_FEEDBACK_PLI |
+         AULA_SDP_FEEDBACK_FIR));
+  }
+  if (status == AULA_STATUS_OK && !offer->video_off)
+    status = aula_sdp_validate_media(&answer->video, 1);
   if (status == AULA_STATUS_OK) status = aula_sdp_validate_media(&answer->audio, 0);
   return status;
 }
@@ -401,10 +413,4 @@ aula_status aula_sdp_select_answer_with_srtp_policy(
   }
   *out_answer = answer;
   return AULA_STATUS_OK;
-}
-
-aula_status aula_sdp_select_answer_with_policy(const aula_sdp_session *offer,
-                                                 const aula_sdp_answer_policy *policy,
-                                                 aula_sdp_session **out_answer) {
-  return aula_sdp_select_answer_with_srtp_policy(offer, policy, NULL, NULL, out_answer);
 }

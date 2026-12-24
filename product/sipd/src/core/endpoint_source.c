@@ -13,13 +13,19 @@ static const aula_sdp_codec BASELINE_VIDEO_CODECS[] = {
   {AULA_SDP_CODEC_H264, 96U, 90000U, 1U,
    "packetization-mode=1;profile-level-id=42c01f;sprop-parameter-sets=Z0LAH9kAUAW7ARAAAAMAEAAAAwPA8YMkgA==,aMuMsg=="}
 };
+/* The native backend answers to two names. */
+static int endpoint_source_is_rtsp(const aula_endpoint *endpoint) {
+  return endpoint->backend_config.name != NULL &&
+      (strcmp(endpoint->backend_config.name, "rtsp_native") == 0 ||
+       strcmp(endpoint->backend_config.name, "rtsp_gst_process") == 0);
+}
+
 const aula_sdp_codec *endpoint_video_codecs(
     const aula_endpoint *endpoint, aula_sdp_codec *dynamic_codec,
     char *dynamic_fmtp, size_t dynamic_fmtp_capacity, size_t *out_count) {
   if (out_count == NULL || dynamic_codec == NULL || dynamic_fmtp == NULL)
     return NULL;
-  if (endpoint != NULL && endpoint->backend_config.name != NULL &&
-      strcmp(endpoint->backend_config.name, "rtsp_native") == 0) {
+  if (endpoint != NULL && endpoint_source_is_rtsp(endpoint)) {
     if (endpoint->source_h264_profile_present == 0) return NULL;
     int written = snprintf(dynamic_fmtp, dynamic_fmtp_capacity,
                        "packetization-mode=1;profile-level-id=%s",
@@ -43,7 +49,7 @@ aula_status endpoint_discover_source_h264(aula_endpoint *endpoint) {
   aula_status status;
   if (endpoint == NULL || endpoint->backend_config.name == NULL)
     return AULA_STATUS_INVALID_ARGUMENT;
-  if (strcmp(endpoint->backend_config.name, "rtsp_native") != 0) {
+  if (!endpoint_source_is_rtsp(endpoint)) {
     endpoint->source_h264_profile_present = 0;
     return AULA_STATUS_OK;
   }
@@ -57,8 +63,12 @@ aula_status endpoint_discover_source_h264(aula_endpoint *endpoint) {
   status = aula_rtsp_native_discover_h264(
       &endpoint->backend_config, deadline, &capability);
   /* A later timeout or failure reuses the last successful discovery. */
-  if (status != AULA_STATUS_OK)
-    return endpoint->source_h264_profile_present != 0 ? AULA_STATUS_OK : status;
+  if (status != AULA_STATUS_OK && endpoint->source_h264_profile_present != 0)
+    return AULA_STATUS_OK;
+  /* A first keyframe that is late leaves the profile the SDP named. */
+  if (status != AULA_STATUS_OK &&
+      (status != AULA_STATUS_TIMEOUT || capability.profile_level_id[0] == '\0'))
+    return status;
   /* nosemgrep - length bounded */
   (void)memcpy(endpoint->source_h264_profile_level_id,
                capability.profile_level_id,

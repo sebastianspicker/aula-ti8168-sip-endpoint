@@ -51,7 +51,6 @@ typedef struct aula_rtsp_message {
 } aula_rtsp_message;
 
 typedef struct aula_rtsp_stream_parser aula_rtsp_stream_parser;
-typedef struct aula_rtsp_protocol_fixture aula_rtsp_protocol_fixture;
 
 typedef struct aula_media_backend_vtable {
   aula_status (*open)(aula_media_backend *backend,
@@ -79,12 +78,6 @@ struct aula_media_backend {
 aula_status aula_media_backend_validate(const aula_media_backend *backend);
 /* Deterministic fixture backend for host and ARM self-tests. */
 aula_status aula_fixture_backend_create(aula_media_backend *out_backend);
-/* Stable FNV-1a fingerprint of fixture bytes emitted so far, including stream
- * separators.  It lets tests assert repeatability without inspecting files. */
-aula_status aula_fixture_backend_fingerprint(const aula_media_backend *backend,
-                                               uint64_t *out_fingerprint);
-/* Accepts only rtsp://127.0.0.1[:port]/safe-path URIs; no DNS or credentials. */
-aula_status aula_rtsp_local_uri_validate(const char *uri);
 /* Accepts only a lowercase rtsp URI for the exact canonical, permitted IPv4
  * target.  The target and URI never undergo name resolution. */
 aula_status aula_rtsp_authorized_uri_validate(const char *uri,
@@ -95,27 +88,11 @@ aula_status aula_rtsp_stream_parser_push(aula_rtsp_stream_parser *parser,
                                            aula_bytes input,
                                            aula_rtsp_message *out_message);
 void aula_rtsp_stream_parser_destroy(aula_rtsp_stream_parser *parser);
-/* In-memory RTSP protocol fixture.  It never opens a socket or starts the
- * PCM child; callers inject complete or fragmented RTSP stream bytes and
- * inspect the next emitted request or completed H.264 access unit. */
-aula_status aula_rtsp_protocol_fixture_create(uint32_t maximum_access_unit_bytes,
-                                                aula_rtsp_protocol_fixture **out_fixture);
-aula_status aula_rtsp_protocol_fixture_start(aula_rtsp_protocol_fixture *fixture,
-                                               aula_mutable_bytes *out_request);
-aula_status aula_rtsp_protocol_fixture_push(aula_rtsp_protocol_fixture *fixture,
-                                              aula_bytes input,
-                                              aula_mutable_bytes *out_request,
-                                              aula_media_frame *out_frame);
-aula_status aula_rtsp_protocol_fixture_eof(aula_rtsp_protocol_fixture *fixture);
-void aula_rtsp_protocol_fixture_destroy(aula_rtsp_protocol_fixture *fixture);
 /* Native dual-track RTSP (/movie/track1 H264, /movie/track2 MPEG4-GENERIC
  * AAC).  Loopback acquisition is opt-in only when
  * AULA_SIPD_ENABLE_LOCAL_RTSP is exactly 1.  A non-loopback authorized
  * target requires AULA_SIPD_ENABLE_AUTHORIZED_RTSP. */
 aula_status aula_rtsp_native_backend_create(aula_media_backend *out_backend);
-/* Deprecated compatibility spelling.  It creates the native backend and
- * never starts GStreamer, ALSA, or a media child process. */
-aula_status aula_rtsp_gst_process_backend_create(aula_media_backend *out_backend);
 
 #ifdef __cplusplus
 }

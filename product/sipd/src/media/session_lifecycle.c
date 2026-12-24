@@ -1,9 +1,9 @@
+#include "aula_sipd/log.h"
 #include "session_private.h"
 #include "aula_sipd/platform.h"
 #include "aula_sipd/rtcp.h"
 #include "../rtp/session_internal.h"
 #include "../rtcp/framing.h"
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -121,6 +121,11 @@ void aula_media_session_release_prepared(aula_media_session *session, int stop_b
   session->video_transmit_enabled = 0;
   session->status.video_transmit_enabled = 0;
   session->audio_muted = 0;
+  session->audio_muted_since_ns = 0U;
+  session->audio_talkspurt_starts = 0;
+  session->video_clock_offset_ns = 0U;
+  session->video_clock_pts_ns = 0U;
+  session->video_clock_sent_ns = 0U;
   session->status.audio_muted = 0;
   (void)memset(&session->parameter_sets, 0, sizeof(session->parameter_sets));
   (void)memset(&session->receive_parameter_sets, 0, sizeof(session->receive_parameter_sets));
@@ -158,7 +163,7 @@ aula_status aula_media_session_create(const aula_media_session_config *config,
   session->receive_video = (uint8_t *)malloc(session->receive_video_capacity);
   session->receive_video_render_capacity = session->receive_video_capacity + 2048U;
   session->receive_video_render = (uint8_t *)malloc(session->receive_video_render_capacity);
-  session->receive_audio_capacity = (size_t)config->rtp_mtu * 24U;
+  session->receive_audio_capacity = (size_t)AULA_SIPD_MAX_RTP_PACKET_BYTES * 24U;
   session->receive_audio = (uint8_t *)malloc(session->receive_audio_capacity);
   status = aula_h264_depacketizer_create(
       (uint32_t)session->receive_video_capacity, &session->h264_depacketizer);
@@ -232,12 +237,21 @@ aula_status aula_media_session_set_video_transmit_enabled_internal(
   return AULA_STATUS_OK;
 }
 
+uint32_t aula_media_session_muted_samples_internal(
+    const aula_media_session *session, uint64_t now_ns) {
+  if (session->audio_muted == 0 || now_ns < session->audio_muted_since_ns) return 0U;
+  return (uint32_t)((now_ns - session->audio_muted_since_ns) /
+                    (UINT64_C(1000000000) / AULA_G711_SAMPLE_RATE));
+}
+
 aula_status aula_media_session_set_audio_muted_internal(
     aula_media_session *session, int muted) {
+  uint64_t now_ns = 0U;
   if (session == NULL || (muted != 0 && muted != 1)) {
     return AULA_STATUS_INVALID_ARGUMENT;
   }
   if (session->state != AULA_MEDIA_SESSION_COMMITTED) return AULA_STATUS_STATE_ERROR;
+  if (aula_platform_monotonic_now(&now_ns) != AULA_STATUS_OK) return AULA_STATUS_IO_ERROR;
   if (muted != 0 && session->audio_muted == 0) {
     /* Audio media is queued separately from RFC 4733 events, so clearing it
      * makes the mute transition immediate without losing in-flight DTMF. */
@@ -246,6 +260,13 @@ aula_status aula_media_session_set_audio_muted_internal(
     session->audio_remainder_length = 0U;
     session->aec_near_remainder_length = 0U;
     (void)memset(session->aec_near_remainder, 0, sizeof(session->aec_near_remainder));
+    session->audio_muted_since_ns = now_ns;
+  }
+  if (muted == 0 && session->audio_muted != 0) {
+    /* The RTP clock follows the sampling clock, also through silence. */
+    session->g711_packetizer.rtp_timestamp +=
+        aula_media_session_muted_samples_internal(session, now_ns);
+    session->audio_talkspurt_starts = 1;
   }
   session->audio_muted = muted;
   session->status.audio_muted = muted;
@@ -260,14 +281,20 @@ void aula_media_session_rollback_internal(aula_media_session *session) {
   session->status.state = session->state;
 }
 
-static aula_status media_session_send_bye(aula_media_session_stream *stream) {
-  uint8_t output_data[16];
+static aula_status media_session_send_bye(aula_media_session_stream *stream,
+                                           const char *cname) {
+  uint8_t output_data[AULA_RTCP_COMPOUND_PREFIX_BYTES + 8U];
   aula_mutable_bytes output = {output_data, sizeof(output_data), 0U};
+  aula_mutable_bytes bye;
   aula_status status;
   if (stream == NULL || stream->reporter == NULL || stream->transport == NULL) return AULA_STATUS_OK;
-  status = aula_rtcp_reporter_build_bye(stream->reporter, &output);
+  status = aula_rtcp_begin_compound(stream->identity.ssrc, cname, &output);
   if (status != AULA_STATUS_OK) return status;
-  return aula_rtp_session_send_rtcp(stream->transport, (aula_bytes){output.data, output.length});
+  bye = (aula_mutable_bytes){output.data + output.length, output.capacity - output.length, 0U};
+  status = aula_rtcp_reporter_build_bye(stream->reporter, &bye);
+  if (status != AULA_STATUS_OK) return status;
+  return aula_rtp_session_send_rtcp(stream->transport,
+      (aula_bytes){output.data, output.length + bye.length});
 }
 
 aula_status aula_media_session_stop_internal(aula_media_session *session) {
@@ -276,9 +303,11 @@ aula_status aula_media_session_stop_internal(aula_media_session *session) {
   if (session == NULL) return AULA_STATUS_INVALID_ARGUMENT;
   if (session->state == AULA_MEDIA_SESSION_STOPPED) return AULA_STATUS_OK;
   if (session->state == AULA_MEDIA_SESSION_COMMITTED) {
-    status = aula_media_session_send_receive_bye(session);
+    /* Nobody is there to hear it if the peer has turned video off. */
+    status = session->negotiated_h264_profile_level_id[0] == '\0' ? AULA_STATUS_OK :
+        aula_media_session_send_receive_bye(session);
     if (status != AULA_STATUS_OK && status != AULA_STATUS_UNSUPPORTED) result = status;
-    status = media_session_send_bye(&session->audio);
+    status = media_session_send_bye(&session->audio, session->config.local_cname);
     if (status != AULA_STATUS_OK && status != AULA_STATUS_UNSUPPORTED && result == AULA_STATUS_OK) result = status;
     aula_media_session_release_prepared(session, 1);
   } else {
@@ -368,13 +397,15 @@ aula_status aula_media_session_get_metrics_internal(
 
 size_t aula_media_session_get_descriptors_internal(
     const aula_media_session *session, int *descriptors, size_t capacity) {
-  size_t count;
+  size_t count = 0U;
   if (session == NULL || descriptors == NULL || capacity == 0U ||
       session->state != AULA_MEDIA_SESSION_COMMITTED)
     return 0U;
-  count = aula_rtp_session_get_descriptors_internal(
-      session->video.transport, descriptors, capacity);
-  if (count < capacity)
+  /* Nobody reads from an inactive stream, so its packets must not wake us. */
+  if (session->video_direction != AULA_SDP_INACTIVE)
+    count = aula_rtp_session_get_descriptors_internal(
+        session->video.transport, descriptors, capacity);
+  if (session->audio_direction != AULA_SDP_INACTIVE && count < capacity)
     count += aula_rtp_session_get_descriptors_internal(
         session->audio.transport, descriptors + count, capacity - count);
   return count;
@@ -420,9 +451,9 @@ void aula_media_session_report_rtcp_internal(
       highest = aula_rtcp_frame_read_u32(block + 8U);
       jitter = aula_rtcp_frame_read_u32(block + 12U);
     }
-    (void)fprintf(stderr,
-        "aula-sipd: rtcp-report video=%d type=%u blocks=%u local_target=%d "
-        "highest_sequence=%lu fraction_lost=%u cumulative_loss=%ld jitter=%lu\n",
+    aula_log_diagnostic(AULA_LOG_INFO,
+      "rtcp-report video=%d type=%u blocks=%u local_target=%d "
+        "highest_sequence=%lu fraction_lost=%u cumulative_loss=%ld jitter=%lu",
         stream == &session->video, (unsigned int)frame.packet_type,
         (unsigned int)frame.count, frame.count != 0U && target == stream->identity.ssrc,
         (unsigned long)highest, fraction, (long)signed_loss, (unsigned long)jitter);

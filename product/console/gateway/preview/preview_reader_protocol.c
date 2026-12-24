@@ -1,4 +1,5 @@
 #include "preview_reader_internal.h"
+#include "rtsp_private.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -34,6 +35,75 @@ aula_status aula_preview_render_request(
   reader->next_cseq++;
   reader->state = next_state;
   return AULA_STATUS_OK;
+}
+
+static uint64_t keepalive_interval_milliseconds(
+    const aula_preview_reader *reader) {
+  uint32_t timeout = reader->session_timeout_seconds == 0U ?
+      AULA_RTSP_NATIVE_DEFAULT_SESSION_TIMEOUT_SECONDS :
+      reader->session_timeout_seconds;
+  uint32_t interval = timeout / 3U;
+  if (interval == 0U) interval = 1U;
+  if (interval > AULA_RTSP_NATIVE_MAX_KEEPALIVE_INTERVAL_SECONDS) {
+    interval = AULA_RTSP_NATIVE_MAX_KEEPALIVE_INTERVAL_SECONDS;
+  }
+  return (uint64_t)interval * 1000U;
+}
+
+aula_status aula_preview_reader_keepalive(aula_preview_reader *reader,
+                                            uint64_t now_milliseconds,
+                                            aula_mutable_bytes *out_request) {
+  char headers[192];
+  uint32_t cseq;
+  int written;
+  aula_status status;
+  if (reader == NULL || !aula_preview_output_is_valid(out_request)) {
+    return AULA_STATUS_INVALID_ARGUMENT;
+  }
+  out_request->length = 0U;
+  if (reader->state != AULA_PREVIEW_READER_STREAMING) return AULA_STATUS_OK;
+  if (reader->keepalive_due_milliseconds == 0U) {
+    reader->keepalive_due_milliseconds =
+        now_milliseconds + keepalive_interval_milliseconds(reader);
+  }
+  if (now_milliseconds < reader->keepalive_due_milliseconds) {
+    return AULA_STATUS_OK;
+  }
+  written = snprintf(headers, sizeof(headers), "%sContent-Length: 0\r\n",
+                     reader->session_header);
+  if (written < 0 || (size_t)written >= sizeof(headers)) {
+    return AULA_STATUS_LIMIT_EXCEEDED;
+  }
+  cseq = reader->next_cseq;
+  status = aula_preview_render_request(
+      reader, "GET_PARAMETER", reader->aggregate_uri, headers,
+      AULA_PREVIEW_READER_STREAMING, out_request);
+  if (status != AULA_STATUS_OK) return status;
+  reader->keepalive_cseq = cseq;
+  reader->keepalive_due_milliseconds =
+      now_milliseconds + keepalive_interval_milliseconds(reader);
+  return AULA_STATUS_OK;
+}
+
+static void note_session_timeout(aula_preview_reader *reader,
+                                 const aula_rtsp_message *message) {
+  uint32_t timeout = 0U;
+  if (message->session_id[0] != '\0' &&
+      aula_rtsp_stream_parser_session_timeout(reader->parser, &timeout) != 0) {
+    reader->session_timeout_seconds = timeout;
+  }
+}
+
+/* Any answer to the pending keepalive shows a live camera, except that its
+ * session is gone. A camera may not implement GET_PARAMETER. */
+static aula_status consume_streaming_response(
+    aula_preview_reader *reader, const aula_rtsp_message *message) {
+  if (reader->keepalive_cseq == 0U ||
+      message->cseq != reader->keepalive_cseq) return AULA_STATUS_AGAIN;
+  if (message->status_code == 454U) return AULA_STATUS_INVALID_DATA;
+  note_session_timeout(reader, message);
+  reader->keepalive_cseq = 0U;
+  return AULA_STATUS_AGAIN;
 }
 
 static int line_prefix_is(const uint8_t *line, size_t length,
@@ -198,10 +268,14 @@ static aula_status select_video_track(aula_preview_reader *reader,
 aula_status aula_preview_consume_response(
     aula_preview_reader *reader, const aula_rtsp_message *message,
     aula_mutable_bytes *out_request) {
+  if (reader->state == AULA_PREVIEW_READER_STREAMING) {
+    return consume_streaming_response(reader, message);
+  }
   if (message->cseq + 1U != reader->next_cseq || message->status_code < 200U ||
       message->status_code > 299U) {
     return AULA_STATUS_INVALID_DATA;
   }
+  note_session_timeout(reader, message);
   if (reader->state == AULA_PREVIEW_READER_OPTIONS) {
     return aula_preview_render_request(
         reader, "DESCRIBE", reader->aggregate_uri,
@@ -217,16 +291,15 @@ aula_status aula_preview_consume_response(
         AULA_PREVIEW_READER_SETUP, out_request);
   }
   if (reader->state == AULA_PREVIEW_READER_SETUP) {
-    char session_header[160];
     int written;
     if (message->session_id[0] == '\0') return AULA_STATUS_INVALID_DATA;
-    written = snprintf(session_header, sizeof(session_header),
+    written = snprintf(reader->session_header, sizeof(reader->session_header),
                        "Session: %s\r\n", message->session_id);
-    if (written < 0 || (size_t)written >= sizeof(session_header)) {
+    if (written < 0 || (size_t)written >= sizeof(reader->session_header)) {
       return AULA_STATUS_LIMIT_EXCEEDED;
     }
     return aula_preview_render_request(
-        reader, "PLAY", reader->aggregate_uri, session_header,
+        reader, "PLAY", reader->aggregate_uri, reader->session_header,
         AULA_PREVIEW_READER_PLAY, out_request);
   }
   if (reader->state == AULA_PREVIEW_READER_PLAY) {

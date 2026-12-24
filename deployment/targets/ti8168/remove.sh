@@ -21,6 +21,7 @@ LOCK=/var/run/aula-ti8168-sip-endpoint-operation.lock
 CRON_TX=$BASE/cron-transaction
 AUTOSTART_TX=$BASE/autostart-transaction
 PURGE_TX=$BASE/purge-transaction
+REMOVE_TX=$BASE/remove-transaction
 ROLLBACK_TX=$BASE/rollback-transaction
 STARTER=$BASE/live-start.sh
 INTERNAL_LOCK=aula-ti8168-sip-endpoint-live-internal-v1; SIP_CA=$BASE/tls/sip-ca.crt; SIP_CA_UID=$(id -u aula-sip 2>/dev/null || true); SIP_CA_GID=0
@@ -40,6 +41,17 @@ write_purge_tx() { write_transaction "$PURGE_TX" "$BASE/.purge-transaction.XXXXX
 read_purge_tx() {
     require_regular "$PURGE_TX"; purge_phase=$(cat "$PURGE_TX")
     case $purge_phase in purge-v1:prepared|purge-v1:profile-removed|purge-v1:state-purged) ;; *) die 'purge transaction is unsafe' ;; esac
+}
+write_remove_tx() { write_transaction "$REMOVE_TX" "$BASE/.remove-transaction.XXXXXX" "remove-v1:$1" removal; }
+require_version() { case $1 in ''|.|..|*[!A-Za-z0-9._-]*) die 'release version is unsafe' ;; esac; }
+read_remove_tx() {
+    require_regular "$REMOVE_TX"; root_owned_not_writable "$REMOVE_TX" || die 'removal transaction is unsafe'
+    unfinished_removal=$(cat "$REMOVE_TX")
+    case $unfinished_removal in
+        remove-v1:apply) ;;
+        remove-v1:release:*) require_version "${unfinished_removal#remove-v1:release:}" ;;
+        *) die 'removal transaction is unsafe' ;;
+    esac
 }
 mounted_from() {
     [ -e "$1" ] && [ -e "$2" ] && [ "$1" -ef "$2" ] || return 1
@@ -67,12 +79,13 @@ validate_root_ssh_overlay() {
     cmp -s "$ROOT_PASSWD_SOURCE" /etc/passwd || die 'managed root-SSH passwd source does not match its active bind view'
 }
 
-purge=0 purge_device=0
+purge=0 purge_device=0 one_release=''
 case ${1:-}:${2:-} in
     --apply:) ;;
+    --release:?*) one_release=$2; require_version "$one_release" ;;
     --purge-owned-state:) purge=1 ;;
     --purge-owned-state:--purge-device-state) purge=1 purge_device=1 ;;
-    *) printf '%s\n' "usage: $0 {--apply|--purge-owned-state [--purge-device-state]}" >&2; exit 64 ;;
+    *) printf '%s\n' "usage: $0 {--apply|--release VERSION|--purge-owned-state [--purge-device-state]}" >&2; exit 64 ;;
 esac
 [ "$(id -u)" = 0 ] || die 'must run as root on the target'
 if [ -f "$JOURNAL" ] && [ ! -L "$JOURNAL" ]; then
@@ -94,17 +107,26 @@ root_owned_not_writable() {
 require_secure_path_chain() { path=$1; while [ "$path" != / ]; do root_owned_not_writable "$path" || die "unsafe root-owned path chain: $path"; path=$(dirname "$path"); done; }
 acquire_lock() {
     if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    [ -d "$LOCK" ] && [ ! -L "$LOCK" ] || die 'live operation lock is unsafe'
     # A crash between mkdir and the pid write leaves an empty lock; reclaim it once it is stale.
-    if [ -d "$LOCK" ] && [ ! -L "$LOCK" ] && [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] &&
-       [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
-        rmdir "$LOCK" 2>/dev/null || true
-        if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    if [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] && [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
+        rm -f "$LOCK"/stale.*
+        (set -C; printf '%s\n' "$$" > "$LOCK/pid") 2>/dev/null || die 'another live operation is active'
+        return
     fi
     [ -f "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] || die 'another live operation is active'
-    pid=$(cat "$LOCK/pid"); case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
+    pid=$(cat "$LOCK/pid") || die 'another live operation is active'
+    case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
     kill -0 "$pid" 2>/dev/null && die 'another live operation is active'
-    rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || die 'stale live operation lock cannot be recovered'
-    mkdir "$LOCK" || die 'cannot acquire live operation lock'; printf '%s\n' "$$" > "$LOCK/pid"
+    # The owner is dead. Only one of several contenders can rename its record;
+    # one that got the record of a new owner instead puts it back.
+    mv "$LOCK/pid" "$LOCK/stale.$$" 2>/dev/null || die 'another live operation is active'
+    if [ "$(cat "$LOCK/stale.$$")" != "$pid" ]; then
+        mv "$LOCK/stale.$$" "$LOCK/pid"
+        die 'another live operation is active'
+    fi
+    printf '%s\n' "$$" > "$LOCK/pid"
+    rm -f "$LOCK/stale.$$"
 }
 release_lock() { rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true; }
 require_regular() { [ -f "$1" ] && [ ! -L "$1" ] || die "recorded file is absent or unsafe: $1"; }
@@ -124,14 +146,7 @@ rollback_selector_version() {
 }
 read_rollback_transaction() {
     require_regular "$ROLLBACK_TX"; root_owned_not_writable "$ROLLBACK_TX" || die 'rollback transaction is unsafe'
-    rollback_values=$(awk '
-        $0 == "rollback-v1" { header++; next }
-        /^old:[A-Za-z0-9._-]+$/ { old++; old_value=substr($0, 5); next }
-        /^new:[A-Za-z0-9._-]+$/ { new++; new_value=substr($0, 5); next }
-        /^phase:(prepared|applied|healthy)$/ { phase++; phase_value=substr($0, 7); next }
-        { exit 1 }
-        END { if (header == 1 && old == 1 && new == 1 && phase == 1) print old_value, new_value, phase_value; else exit 1 }
-    ' "$ROLLBACK_TX") || die 'rollback transaction is unsafe'
+    rollback_values=$(read_rollback_values) || die 'rollback transaction is unsafe'
     set -- $rollback_values; [ "$#" -eq 3 ] || die 'rollback transaction is unsafe'
     rollback_old=$1 rollback_new=$2 rollback_phase=$3
     [ "$rollback_old" != "$rollback_new" ] || die 'rollback transaction selectors are unsafe'
@@ -200,6 +215,18 @@ validate_runtime_leaf() {
     [ -f "$1" ] && [ ! -L "$1" ] || die "campaign runtime state is unsafe: $relative"
     [ "$relative" != tls/sip-ca.crt ] || { sip_ca_ownership_ok "$1" || die 'SIP CA ownership is unsafe'; find "$1" -prune -perm 0600 | grep -Fx "$1" >/dev/null || die 'SIP CA mode is unsafe'; }
     case $relative in
+        gateway/service.log.1|nginx/service.log.1|sip/service.log.1|gateway/.account.json.pending) ;; # cut off or from older releases
+        gateway/.account.json.tmp.*)
+            suffix=${relative#gateway/.account.json.tmp.}
+            case $suffix in *[!0-9a-f]*) die "unexpected object blocks owned-state purge: $relative" ;; esac
+            [ "${#suffix}" -eq 16 ] || die "unexpected object blocks owned-state purge: $relative"
+            ;;
+        sip/.aula-settings-*)
+            suffix=${relative#sip/.aula-settings-}
+            case ${suffix%%-*}:${suffix#*-} in :*|*:|*[!0-9:]*) die "unexpected object blocks owned-state purge: $relative" ;; esac
+            case $suffix in *:*) die "unexpected object blocks owned-state purge: $relative" ;; esac
+            [ "$suffix" = "${suffix%%-*}-${suffix#*-}" ] || die "unexpected object blocks owned-state purge: $relative"
+            ;;
         gateway/account.json|gateway/service.log|nginx/service.log|nginx/nginx-error.log|nginx/nginx-access.log|nginx/nginx.pid|sip/settings.json|sip/service.log|tls/server.crt|tls/server.key|tls/sip-ca.crt|aula-sipd.conf|aula-sipd.conf.before|gateway.conf|bootstrap-token) ;;
         *) die "unexpected object blocks owned-state purge: $relative" ;;
     esac
@@ -243,7 +270,7 @@ validate_device_state() {
     while IFS= read -r object; do
         [ -z "$object" ] || {
             case ${object##*/} in
-                jobs.json|jobs.pending|jobs.lock|listener.lock|oem-credentials.json|oem-credentials.pending|service.log) ;;
+                jobs.json|jobs.pending|jobs.lock|listener.lock|oem-credentials.json|oem-credentials.pending|service.log|service.log.1) ;;
                 *) die "unexpected object blocks device-state purge: $object" ;;
             esac
             [ -f "$object" ] && [ ! -L "$object" ] || die "campaign device state is unsafe: $object"
@@ -255,12 +282,32 @@ EOF
 remove_device_state() {
     validate_device_state
     [ -d "$BASE/device" ] || return 0
-    for leaf in jobs.json jobs.pending jobs.lock listener.lock oem-credentials.json oem-credentials.pending service.log; do
+    for leaf in jobs.json jobs.pending jobs.lock listener.lock oem-credentials.json oem-credentials.pending service.log service.log.1; do
         rm -f "$BASE/device/$leaf"
     done
     rmdir "$BASE/device" || die 'campaign device directory did not become empty'
 }
+# An object that nothing records would stop the purge at its last steps, when the
+# operator's accounts, settings and TLS files are already gone.
+validate_owned_directories() {
+    while IFS= read -r object; do
+        [ -n "$object" ] || continue
+        case $object in
+            "$RELEASES"/*) [ "$(journal_count "release:${object##*/}")" = 1 ] || die "unexpected object blocks owned-state purge: ${object#"$BASE"/}" ;;
+            "$IDENTITY/group"|"$IDENTITY/group.before") ;;
+            "$CURRENT") [ "$(journal_count "link:$CURRENT")" = 1 ] || die 'unexpected object blocks owned-state purge: current' ;;
+            "$RELEASES"|"$IDENTITY"|"$JOURNAL"|"$PURGE_TX"|"$ROOT_SSH_BACKUP"|"$MEDIA_GATE_RECORD"|"$AUTOSTART_ENABLED") ;;
+            "$BASE/gateway"|"$BASE/nginx"|"$BASE/sip"|"$BASE/tls"|"$BASE/device") ;;
+            "$BASE/aula-sipd.conf"|"$BASE/aula-sipd.conf.before"|"$BASE/gateway.conf"|"$BASE/bootstrap-token") ;;
+            "$BASE/live-start.sh"|"$BASE/live-autostart.sh"|"$BASE/live-rollback.sh"|"$BASE/live-remove.sh"|"$BASE/live-transaction-records.sh"|"$BASE/live-verify-payload.sh") ;;
+            *) die "unexpected object blocks owned-state purge: ${object#"$BASE"/}" ;;
+        esac
+    done <<EOF
+$(for directory in "$BASE" "$RELEASES" "$IDENTITY"; do [ ! -d "$directory" ] || find "$directory" -mindepth 1 -maxdepth 1 -print; done)
+EOF
+}
 validate_runtime_state() {
+    validate_owned_directories
     validate_device_state
     for directory in "$BASE/gateway" "$BASE/nginx" "$BASE/sip" "$BASE/tls"; do validate_service_directory "$directory"; done
     for leaf in "$BASE/aula-sipd.conf" "$BASE/aula-sipd.conf.before" "$BASE/gateway.conf" "$BASE/bootstrap-token"; do [ ! -e "$leaf" ] && [ ! -L "$leaf" ] || validate_runtime_leaf "$leaf"; done
@@ -465,6 +512,81 @@ validate_journal() {
 validate_purge_recovery_journal() {
     validate_journal 1
 }
+delete_release() {
+    release=$RELEASES/$1
+    [ -e "$release" ] || [ -L "$release" ] || return 0
+    require_secure_path_chain "$release"
+    awk -v base="$BASE" -v releases="$RELEASES" -v release="$release" '$5 == base || $5 == releases || $5 == release || index($5, release "/") == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo && die 'recorded release or managed ancestor is mounted'
+    rm -rf "$release"
+    durability_barrier
+}
+# Rewrites the journal without the rows for which the given function succeeds.
+drop_rows() {
+    temporary=$(mktemp "$BASE/.live-owned-files.XXXXXX") || die 'cannot create journal temporary'
+    while IFS= read -r entry; do "$1" "$entry" || printf '%s\n' "$entry" >> "$temporary"; done < "$JOURNAL"
+    chown 0:0 "$temporary"; chmod 0600 "$temporary"
+    mv "$temporary" "$JOURNAL" || die 'cannot atomically update the ownership journal'
+    durability_barrier
+}
+# What --apply removes. A row stays for as long as its object is there.
+is_removed() {
+    case $1 in
+        release:*) object=$RELEASES/${1#release:} ;;
+        release-sha256:*) object=${1#release-sha256:}; object=$RELEASES/${object%:*} ;;
+        link:"$CURRENT"|file:"$BASE/live-start.sh"|file:"$BASE/live-autostart.sh"|file:"$BASE/live-rollback.sh"|file:"$BASE/live-verify-payload.sh"|file:"$MEDIA_GATE_RECORD"|file:"$AUTOSTART_ENABLED") object=${1#*:} ;;
+        mount:/etc/group:*) if mounted_from "$IDENTITY/group" /etc/group; then return 1; else return 0; fi ;;
+        mount:/run/aula-state:*) if mounted_from "$BASE" /run/aula-state; then return 1; else return 0; fi ;;
+        root-ssh-passwd:*|root-ssh-passwd-backup:*|root-ssh-apply:*) return 0 ;; # restored and compared before
+        *) return 1 ;;
+    esac
+    [ ! -e "$object" ] && [ ! -L "$object" ]
+}
+finish_apply() {
+    drop_rows is_removed
+    # Its bytes are in use again, so this copy of them has no purpose any more.
+    if [ -f "$ROOT_SSH_BACKUP" ] && [ ! -L "$ROOT_SSH_BACKUP" ] && cmp -s "$ROOT_SSH_BACKUP" /etc/passwd; then
+        rm -f "$ROOT_SSH_BACKUP"
+    fi
+    clear_transaction "$REMOVE_TX"
+}
+is_row_of_old_release() { case $1 in "release:$old_release"|"release-sha256:$old_release:"*) return 0 ;; esac; return 1; }
+finish_one_release() {
+    old_release=$1
+    if [ -L "$CURRENT" ] && [ "$(rollback_selector_version)" = "$old_release" ]; then
+        clear_transaction "$REMOVE_TX"
+        die "release is active again and stays: $old_release"
+    fi
+    delete_release "$old_release"
+    drop_rows is_row_of_old_release
+    clear_transaction "$REMOVE_TX"
+    printf '%s\n' "live-remove: release removed: $old_release"
+}
+remove_one_release() {
+    [ "$(journal_count "release:$one_release")" = 1 ] || die "release is not recorded: $one_release"
+    active_release=
+    [ ! -L "$CURRENT" ] || active_release=$(rollback_selector_version)
+    [ "$one_release" != "$active_release" ] || die "release is active: $one_release"
+    # The newest other one is what an operator goes back to if the active one fails.
+    way_back=$(awk -v active="$active_release" 'index($0, "release:") == 1 { version = substr($0, 9); if (version != active) newest = version } END { print newest }' "$JOURNAL")
+    [ "$one_release" != "$way_back" ] || die "release is the way back from the active one: $one_release"
+    write_remove_tx "release:$one_release"
+    finish_one_release "$one_release"
+}
+# An interrupted removal comes first, whatever was asked for this time.
+resume_removal() {
+    [ -e "$REMOVE_TX" ] || [ -L "$REMOVE_TX" ] || return 0
+    read_remove_tx
+    if [ "$unfinished_removal" = remove-v1:apply ]; then
+        validate_journal 1
+        purge_requested=$purge purge=0
+        remove_profile
+        finish_apply
+        purge=$purge_requested
+        return
+    fi
+    finish_one_release "${unfinished_removal#remove-v1:release:}"
+    [ "$unfinished_removal" != "remove-v1:release:$one_release" ] || exit 0
+}
 finalize_purge() {
     # This is reachable only after `state-purged` was durably recorded.  The
     # final unlinks are exact recovery artifacts; rmdir still rejects any
@@ -479,8 +601,65 @@ finalize_purge() {
     printf '%s\n' 'live-remove: campaign-owned state purged; managed root-SSH substrate preserved'
 }
 
+# Cron must stop re-invoking the profile before the first service stop.  The
+# rewrite removes only the two exact owned lines and preserves every other row.
+remove_profile() {
+    [ "$(journal_count "cron-comment:$CRON_COMMENT")" = 0 ] || remove_owned_cron
+
+    if [ -L "$CURRENT" ] && [ -x "$CURRENT/etc/init.d/S99aula" ]; then
+        stop_version=$(rollback_selector_version)
+        verify_installed_release "$stop_version"
+        "$CURRENT/etc/init.d/S99aula" stop >/dev/null 2>&1 || die 'cannot stop active services'
+    fi
+
+    # Pass 1: the passwd restore, before any unmount or deletion, so a failed restore
+    # leaves every other journaled object in place and a rerun can retry it.
+    while IFS= read -r entry; do
+        case $entry in
+            root-ssh-passwd:*)
+                require_secure_path_chain "$ROOT_SSH_APPLY"
+                temporary=$ROOT_SSH_PROVISION/account-overlays/${ROOT_PASSWD_MOUNT#/root-ssh-provision/account-overlays/}; temporary=${temporary%/passwd}/.passwd.aula-ti8168-sip-endpoint-restore.$$
+                cp "$ROOT_SSH_BACKUP" "$temporary"; chown 0:0 "$temporary"; chmod 0644 "$temporary"; mv "$temporary" "$ROOT_PASSWD_SOURCE"
+                "$ROOT_SSH_APPLY" || die 'managed root-SSH apply failed while restoring passwd source'
+                cmp -s "$ROOT_SSH_BACKUP" /etc/passwd || die 'managed root-SSH passwd restore did not activate exact prior bytes'
+                ;;
+            *) : ;;
+        esac
+    done < "$JOURNAL"
+    # Pass 2: bind mounts.
+    while IFS= read -r entry; do
+        case $entry in
+            mount:/run/aula-state:"$BASE")
+                if mounted_from "$BASE" /run/aula-state; then umount /run/aula-state; fi
+                ;;
+            mount:/etc/group:"$IDENTITY/group")
+                if mounted_from "$IDENTITY/group" /etc/group; then umount /etc/group || die 'cannot remove managed group bind mount'; fi
+                ;;
+            *) : ;;
+        esac
+    done < "$JOURNAL"
+    # The selector goes first: a rerun must not verify a half-deleted release.
+    remove_journaled "link:$CURRENT" "$CURRENT"
+    # Pass 3: release deletions.
+    while IFS= read -r entry; do
+        case $entry in
+            release:*)
+                delete_release "${entry#release:}"
+                ;;
+            *) : ;;
+        esac
+    done < "$JOURNAL"
+
+    [ "$purge" = 1 ] || remove_journaled "file:$BASE/live-start.sh" "$BASE/live-start.sh"
+    [ "$purge" = 1 ] || remove_journaled "file:$BASE/live-autostart.sh" "$BASE/live-autostart.sh"
+    remove_journaled "file:$MEDIA_GATE_RECORD" "$MEDIA_GATE_RECORD"
+    remove_journaled "file:$AUTOSTART_ENABLED" "$AUTOSTART_ENABLED"
+    [ "$purge" = 1 ] || remove_journaled "file:$BASE/live-rollback.sh" "$BASE/live-rollback.sh"
+    [ "$purge" = 1 ] || remove_journaled "file:$BASE/live-verify-payload.sh" "$BASE/live-verify-payload.sh"
+}
+
 # Validate every journal target before the first service stop, unmount, restore,
-# unlink, or release deletion.  The second pass below is mutation-only.
+# unlink, or release deletion.  remove_profile is mutation-only.
 acquire_lock; trap release_lock EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
@@ -503,6 +682,13 @@ fi
 [ ! -e "$PRIVATE_LAB_TX" ] && [ ! -L "$PRIVATE_LAB_TX" ] || die 'private-lab configuration transaction is unresolved; recover it before removal'
 recover_cron_transaction
 reconcile_autostart_transaction
+resume_removal
+if [ -n "$one_release" ]; then
+    [ ! -e "$PURGE_TX" ] && [ ! -L "$PURGE_TX" ] || die 'a purge is unfinished; run it again first'
+    validate_journal
+    remove_one_release
+    exit 0
+fi
 profile_removal=1
 if [ "$purge" = 1 ] && { [ -e "$PURGE_TX" ] || [ -L "$PURGE_TX" ]; }; then
     read_purge_tx
@@ -518,71 +704,14 @@ else
     if [ "$purge" = 1 ]; then
         validate_purge_integrity_evidence
         write_purge_tx prepared
+    else
+        write_remove_tx apply
     fi
 fi
 
-# Cron must stop re-invoking the profile before the first service stop.  The
-# rewrite removes only the two exact owned lines and preserves every other row.
 if [ "$profile_removal" = 1 ]; then
-[ "$(journal_count "cron-comment:$CRON_COMMENT")" = 0 ] || remove_owned_cron
-
-if [ -L "$CURRENT" ] && [ -x "$CURRENT/etc/init.d/S99aula" ]; then
-    stop_version=$(rollback_selector_version)
-    verify_installed_release "$stop_version"
-    "$CURRENT/etc/init.d/S99aula" stop >/dev/null 2>&1 || die 'cannot stop active services'
-fi
-
-# Pass 1: the passwd restore, before any unmount or deletion, so a failed restore
-# leaves every other journaled object in place and a rerun can retry it.
-while IFS= read -r entry; do
-    case $entry in
-        root-ssh-passwd:*)
-            require_secure_path_chain "$ROOT_SSH_APPLY"
-            temporary=$ROOT_SSH_PROVISION/account-overlays/${ROOT_PASSWD_MOUNT#/root-ssh-provision/account-overlays/}; temporary=${temporary%/passwd}/.passwd.aula-ti8168-sip-endpoint-restore.$$
-            cp "$ROOT_SSH_BACKUP" "$temporary"; chown 0:0 "$temporary"; chmod 0644 "$temporary"; mv "$temporary" "$ROOT_PASSWD_SOURCE"
-            "$ROOT_SSH_APPLY" || die 'managed root-SSH apply failed while restoring passwd source'
-            cmp -s "$ROOT_SSH_BACKUP" /etc/passwd || die 'managed root-SSH passwd restore did not activate exact prior bytes'
-            ;;
-        *) : ;;
-    esac
-done < "$JOURNAL"
-# Pass 2: bind mounts.
-while IFS= read -r entry; do
-    case $entry in
-        mount:/run/aula-state:"$BASE")
-            if mounted_from "$BASE" /run/aula-state; then umount /run/aula-state; fi
-            ;;
-        mount:/etc/group:"$IDENTITY/group")
-            if mounted_from "$IDENTITY/group" /etc/group; then umount /etc/group || die 'cannot remove managed group bind mount'; fi
-            ;;
-        *) : ;;
-    esac
-done < "$JOURNAL"
-# Pass 3: release deletions.
-while IFS= read -r entry; do
-    case $entry in
-        release:*)
-            version=${entry#release:}
-            release=$RELEASES/$version
-            if [ -e "$release" ] || [ -L "$release" ]; then
-                require_secure_path_chain "$release"
-                awk -v base="$BASE" -v releases="$RELEASES" -v release="$release" '$5 == base || $5 == releases || $5 == release || index($5, release "/") == 1 { found = 1 } END { exit !found }' /proc/self/mountinfo && die 'recorded release or managed ancestor is mounted'
-                rm -rf "$release"
-                durability_barrier
-            fi
-            ;;
-        *) : ;;
-    esac
-done < "$JOURNAL"
-
-remove_journaled "link:$CURRENT" "$CURRENT"
-[ "$purge" = 1 ] || remove_journaled "file:$BASE/live-start.sh" "$BASE/live-start.sh"
-[ "$purge" = 1 ] || remove_journaled "file:$BASE/live-autostart.sh" "$BASE/live-autostart.sh"
-remove_journaled "file:$MEDIA_GATE_RECORD" "$MEDIA_GATE_RECORD"
-remove_journaled "file:$AUTOSTART_ENABLED" "$AUTOSTART_ENABLED"
-[ "$purge" = 1 ] || remove_journaled "file:$BASE/live-rollback.sh" "$BASE/live-rollback.sh"
-[ "$purge" = 1 ] || remove_journaled "file:$BASE/live-verify-payload.sh" "$BASE/live-verify-payload.sh"
-if [ "$purge" = 1 ]; then write_purge_tx profile-removed; fi
+    remove_profile
+    if [ "$purge" = 1 ]; then write_purge_tx profile-removed; fi
 fi
 if [ "$purge" = 1 ]; then
     # Revalidate the fixed allowlist so a retry can complete a partial purge
@@ -591,5 +720,6 @@ if [ "$purge" = 1 ]; then
     write_purge_tx state-purged
     finalize_purge
 else
+    finish_apply
     printf '%s\n' 'live-remove: recorded releases and managed bind mounts removed; audit journal retained'
 fi

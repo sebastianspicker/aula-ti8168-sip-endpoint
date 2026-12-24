@@ -11,12 +11,14 @@ PASSWD = "root:x:0:0::/root:/bin/sh\n"
 
 class RootSshBackupTest(unittest.TestCase):
     def script(self, tmp, view):
-        text = function_text("install.sh", "install_service_users_into_root_ssh").replace("/etc/passwd", str(view))
+        text = "".join(function_text("install.sh", name) + "\n" for name in (
+            "append_service_users", "source_was_already_switched", "record_root_ssh",
+            "install_service_users_into_root_ssh")).replace("/etc/passwd", str(view))
         return (PRELUDE
                 + f"ROOT_PASSWD_SOURCE={tmp}/passwd\nROOT_SSH_BACKUP={tmp}/backup\nJOURNAL={tmp}/journal\n"
                   f"IDENTITY={tmp}/identity\nROOT_SSH_PROVISION={tmp}/prov\nROOT_SSH_USER=u\n"
                   f"ROOT_SSH_APPLY={tmp}/apply.sh\n"
-                  "chown() { :; }\nrequire_secure_path_chain() { :; }\ndurability_barrier() { :; }\n"
+                  "root_owned_not_writable() { :; }\nchown() { :; }\nrequire_secure_path_chain() { :; }\ndurability_barrier() { :; }\n"
                   "record() { grep -Fx \"$1\" \"$JOURNAL\" >/dev/null 2>&1 || printf '%s\\n' \"$1\" >> \"$JOURNAL\"; }\n"
                   + allocator_text() + "\n" + text + "\ninstall_service_users_into_root_ssh\n")
 
@@ -47,6 +49,9 @@ class RootSshBackupTest(unittest.TestCase):
             tmp = Path(tmp)
             (tmp / "passwd").write_text(PASSWD)
             (tmp / "backup").write_text("someone else\n")
+            (tmp / "prov/account-overlays/u").mkdir(parents=True)
+            (tmp / "identity").mkdir()
+            (tmp / "identity/group").write_text("aula-web:x:300:\naula-gateway:x:301:\naula-sip:x:302:\n")
             (tmp / "journal").write_text("")
             result = run_sh(tmp / "run.sh", self.script(tmp, tmp / "view"))
             self.assertIn("backup already exists without journal ownership", result.stderr)

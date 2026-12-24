@@ -10,6 +10,7 @@
 #define AULA_GATEWAY_SALT_BYTES 16U
 #define AULA_GATEWAY_HASH_BYTES 32U
 #define AULA_GATEWAY_SESSION_IDLE_SECONDS (15U * 60U)
+#define AULA_GATEWAY_CLOCK_LAG_SECONDS 60U
 #define AULA_GATEWAY_SESSION_ABSOLUTE_SECONDS (8U * 60U * 60U)
 /* Rotate well before the cookie's Max-Age (the idle timeout) runs out, so an
  * active browser always holds a renewed cookie before the old one expires. */
@@ -162,8 +163,12 @@ typedef struct aula_gateway {
   unsigned int log_write_lines;
   unsigned int log_suppressed;
   pthread_mutex_t state_mutex;
-  /* Daemon reads and mutations use independent serialized connections. */
+  /* Daemon reads and mutations use independent serialized connections. A
+   * read lane is a flag under read_control_mutex so that waiting for it can be
+   * bounded. */
   pthread_mutex_t read_control_mutex;
+  pthread_cond_t read_lane_free;
+  int read_lane_busy[2]; /* daemon, device companion */
   pthread_mutex_t control_mutex;
   int login_hash_active;
   int synchronization_ready;
@@ -230,6 +235,12 @@ int aula_gateway_handle(aula_gateway *gateway,
                          const aula_gateway_request *request,
                          aula_gateway_control_fn control, void *control_context,
                          aula_gateway_response *response);
+/* Adds one line to the bounded request log for a reply that did not come from
+ * aula_gateway_handle, such as the FastCGI adapter's preview stream. */
+void aula_gateway_log_response(aula_gateway *gateway,
+                               const aula_gateway_request *request,
+                               const aula_gateway_response *response,
+                               uint64_t elapsed_milliseconds);
 int aula_gateway_control_exchange(void *context, uint8_t opcode,
                                    uint32_t request_id, const char *payload,
                                    char *response, size_t response_capacity);
@@ -246,7 +257,6 @@ int aula_gateway_backend_response_normalize(uint8_t opcode, const char *input,
 uint64_t aula_gateway_clock_seconds(void);
 int aula_gateway_parse_content_length(const char *text, size_t maximum,
                                        size_t *length_out);
-void aula_gateway_redact(char *destination, size_t capacity, const char *source);
 int aula_gateway_preview_authorize(aula_gateway *gateway,
                                     const aula_gateway_request *request,
                                     aula_gateway_preview_lease *lease,

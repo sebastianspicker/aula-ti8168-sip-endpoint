@@ -64,14 +64,16 @@ The runner enables `AULA_SIPD_ENABLE_CROSS_TESTS` and supplies an explicit
 retain their existing behavior. Cross builds without this option continue
 to omit tests; enabling it without an emulator is a configuration error.
 
-It inspects the real daemon and seven standalone C test executables for
+It inspects the real daemon and every standalone C test executable for
 ELF32, little-endian ARM EABI5, ARMv7 CPU attributes, a soft-float calling
-convention and `/lib/ld-linux.so.3`. It checks the exact eight-test CTest
+convention and `/lib/ld-linux.so.3`. It checks the exact CTest
 inventory and verifies every test command begins with the required QEMU
 command, then runs:
 
 - `test_control_frame`, `test_control_protocol`, `test_config_diagnostics`,
-  `test_config_parse`, `test_request_decode`, `test_sdp`, `test_pjsip_options`;
+  `test_config_parse`, `test_request_decode`, `test_sdp`, `test_pjsip_options`,
+  `test_media_rx`, `test_media_session`, `test_endpoint`, `test_rtsp_reorder`,
+  `test_rtsp_client`, `test_sdp_reinvite`, `test_parser_fuzz`;
 - `check_config_explains_rejection`;
 - `aula-sipd --self-test` and `aula-sipd --fixture-call`.
 
@@ -113,7 +115,7 @@ patch, and cross-builds the minimal PJSIP archives with TLS disabled. Nothing
 is downloaded. The report records the lock, patch, preparer and archive hashes
 and the built static-library hashes.
 
-After the same eight CTests and daemon checks, `sip_smoke.py` starts the real
+After the same CTests and daemon checks, `sip_smoke.py` starts the real
 ARM daemon under QEMU, connects through its production LSZ1 `SOCK_SEQPACKET`
 control socket, originates a private-lab meeting, waits for a correlated SIP
 INVITE/200/ACK and established call state, requests hangup, and checks the

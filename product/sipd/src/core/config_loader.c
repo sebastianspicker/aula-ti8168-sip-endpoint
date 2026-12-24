@@ -91,6 +91,13 @@ static aula_status update_section(config_load_state *state, char *text, const ch
   return strcmp(state->section, "runtime") == 0 || strcmp(state->section, "sip") == 0 || strcmp(state->section, "media") == 0 || strcmp(state->section, "control") == 0 || strcmp(state->section, "limits") == 0 ? AULA_STATUS_OK : AULA_STATUS_CONFIGURATION_ERROR;
 }
 
+/* URI parameters and queries contain '=', so these values may as well. */
+static int value_may_contain_equals(const char *section, const char *key) {
+  return (strcmp(section, "sip") == 0 &&
+          (strcmp(key, "uri") == 0 || strcmp(key, "registrar_uri") == 0)) ||
+         (strcmp(section, "media") == 0 && strcmp(key, "video_source") == 0);
+}
+
 static aula_status apply_config_assignment(aula_config *config, config_load_state *state, char *text,
                                            const char **reason) {
   char *equals = strchr(text, '=');
@@ -99,8 +106,9 @@ static aula_status apply_config_assignment(aula_config *config, config_load_stat
   config_key id;
   *reason = state->section[0] == '\0' ? "setting appears before any [section] header"
                                       : "expected a single key = value";
-  if (state->section[0] == '\0' || equals == NULL || strchr(equals + 1, '=') != NULL) return AULA_STATUS_INVALID_DATA;
+  if (state->section[0] == '\0' || equals == NULL) return AULA_STATUS_INVALID_DATA;
   *equals = '\0'; key = aula_config_trim(text); value = aula_config_trim(equals + 1);
+  if (strchr(value, '=') != NULL && !value_may_contain_equals(state->section, key)) return AULA_STATUS_INVALID_DATA;
   *reason = "missing key before '='";
   if (key[0] == '\0') return AULA_STATUS_INVALID_DATA;
   *reason = "value is too long or contains control characters or '..' segments";

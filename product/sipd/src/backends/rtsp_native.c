@@ -8,6 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -22,17 +23,13 @@ static aula_status native_describe(native_context *c, aula_bytes sdp) {
   if (c == NULL) return AULA_STATUS_INVALID_ARGUMENT;
   status = aula_rtsp_sdp_select_native_tracks(&c->aggregate_uri, sdp, &tracks);
   if (status != AULA_STATUS_OK) return status;
-  if (c->expected_h264_present != 0 &&
-      tracks.h264.profile_level_id[0] != '\0' &&
-      !aula_h264_profile_level_id_compatible(
-          c->expected_h264.profile_level_id,
-          tracks.h264.profile_level_id)) {
-    return AULA_STATUS_INVALID_DATA;
-  }
   c->video_uri = tracks.video_uri; c->audio_uri = tracks.audio_uri;
   c->h264_payload_type = tracks.h264_payload_type;
   c->aac_payload_type = tracks.aac_payload_type; c->aac = tracks.aac;
   c->discovered_h264 = tracks.h264;
+  /* The channels the SETUP requests ask for. */
+  c->video_channel = 0U; c->video_rtcp_channel = 1U;
+  c->audio_channel = 2U; c->audio_rtcp_channel = 3U;
   aula_aac_decoder_destroy(c->aac_decoder); c->aac_decoder = NULL;
   status = c->discovery_only != 0 ? AULA_STATUS_OK :
       aula_aac_decoder_create(&c->aac, &c->aac_decoder);
@@ -43,11 +40,77 @@ static aula_status native_describe(native_context *c, aula_bytes sdp) {
       c->video_uri.text, headers, NATIVE_SETUP_VIDEO) : status;
 }
 
+/* Reads "name=a" or "name=a-b" from the first transport of a SETUP answer and
+ * returns how many numbers it holds; zero if it is absent or malformed. */
+static int native_transport_numbers(const char *transport, const char *name,
+                                     uint32_t maximum, uint32_t numbers[2]) {
+  /* Flawfinder: ignore - argument NUL-terminated */
+  size_t name_length = strlen(name);
+  const char *cursor = transport;
+  int count = 0;
+  while (strncasecmp(cursor, name, name_length) != 0) {
+    cursor += strcspn(cursor, ";,");
+    if (*cursor != ';') return 0;
+    ++cursor;
+    while (*cursor == ' ') ++cursor;
+  }
+  cursor += name_length;
+  for (;;) {
+    uint32_t value = 0U;
+    const char *start = cursor;
+    while (*cursor >= '0' && *cursor <= '9') {
+      value = value * 10U + (uint32_t)(*cursor - '0');
+      if (value > maximum) return 0;
+      ++cursor;
+    }
+    if (cursor == start) return 0;
+    numbers[count++] = value;
+    if (count == 2 || *cursor != '-') break;
+    ++cursor;
+  }
+  return *cursor == '\0' || *cursor == ';' || *cursor == ',' || *cursor == ' ' ?
+      count : 0;
+}
+
+/* Takes over the channels or server ports the camera chose for one track. */
+static aula_status native_setup_transport(native_context *c, int audio) {
+  uint32_t numbers[2] = {0U, 0U};
+  int count;
+  if (c->use_udp != 0) {
+    count = native_transport_numbers(c->parser->transport, "server_port=",
+                                      65535U, numbers);
+    if (count == 0 || numbers[0] == 0U) return AULA_STATUS_INVALID_DATA;
+    *(audio ? &c->audio_source_port : &c->video_source_port) =
+        (uint16_t)numbers[0];
+    *(audio ? &c->audio_rtcp_source_port : &c->video_rtcp_source_port) =
+        (uint16_t)numbers[1];
+    return AULA_STATUS_OK;
+  }
+  count = native_transport_numbers(c->parser->transport, "interleaved=", 255U,
+                                    numbers);
+  if (count != 2 || numbers[0] == numbers[1]) return AULA_STATUS_INVALID_DATA;
+  if (audio != 0 && (numbers[0] == c->video_channel ||
+                     numbers[0] == c->video_rtcp_channel ||
+                     numbers[1] == c->video_channel ||
+                     numbers[1] == c->video_rtcp_channel))
+    return AULA_STATUS_INVALID_DATA;
+  *(audio ? &c->audio_channel : &c->video_channel) = (uint8_t)numbers[0];
+  *(audio ? &c->audio_rtcp_channel : &c->video_rtcp_channel) =
+      (uint8_t)numbers[1];
+  if (numbers[0] > c->parser->channel_limit)
+    c->parser->channel_limit = (uint8_t)numbers[0];
+  if (numbers[1] > c->parser->channel_limit)
+    c->parser->channel_limit = (uint8_t)numbers[1];
+  return AULA_STATUS_OK;
+}
+
 static aula_status native_setup_video(native_context *c,
                                        const aula_rtsp_message *m) {
   char headers[256]; char transport[160]; int written; aula_status status;
   if (m->session_id[0] == '\0') return AULA_STATUS_INVALID_DATA;
   (void)snprintf(c->session, sizeof(c->session), "%s", m->session_id);
+  status = native_setup_transport(c, 0);
+  if (status != AULA_STATUS_OK) return status;
   status = aula_rtsp_native_transport_header(c, &c->audio_udp_fd,
       &c->audio_rtcp_fd, 2U, transport, sizeof(transport));
   if (status != AULA_STATUS_OK) return status;
@@ -58,15 +121,18 @@ static aula_status native_setup_video(native_context *c,
                                 NATIVE_SETUP_AUDIO);
 }
 
+/* Any answer except 454 (session not found) shows that the camera is still
+ * there. One that does not know GET_PARAMETER gets OPTIONS from now on. */
 static aula_status native_keepalive_response(
     native_context *c, const aula_rtsp_message *m) {
   uint32_t session_timeout = 0U;
   uint64_t now_ns = 0U;
   if (c->keepalive_pending == 0 || m->cseq != c->keepalive_cseq ||
-      m->status_code < 200U || m->status_code > 299U ||
-      m->session_id[0] == '\0' || strcmp(m->session_id, c->session) != 0) {
+      m->status_code == 454U) {
     return AULA_STATUS_INVALID_DATA;
   }
+  if (m->status_code == 405U || m->status_code == 501U ||
+      m->status_code == 551U) c->keepalive_with_options = 1;
   if (aula_rtsp_stream_parser_session_timeout(
           c->parser, &session_timeout) != 0) {
     c->session_timeout_seconds = session_timeout;
@@ -98,18 +164,22 @@ static aula_status native_handshake_response(
   if (c->state == NATIVE_SETUP_VIDEO) return native_setup_video(c, m);
   if (c->state == NATIVE_SETUP_AUDIO) {
     char headers[256];
+    aula_status status = native_setup_transport(c, 1);
+    if (status != AULA_STATUS_OK) return status;
     int written = snprintf(headers, sizeof(headers), "Session: %s\r\n", c->session);
     return written < 0 || (size_t)written >= sizeof(headers) ?
         AULA_STATUS_LIMIT_EXCEEDED : aula_rtsp_native_send(c, "PLAY",
             c->aggregate_uri.text, headers, NATIVE_PLAY);
   }
   if (c->state == NATIVE_PLAY) {
-    c->state = NATIVE_STREAMING; c->reconnect_attempts = 0U;
-    c->reconnect_after_ns = 0U; c->health.last_error = AULA_STATUS_OK;
+    c->state = NATIVE_STREAMING;
+    c->reconnect_after_ns = 0U;
     if (aula_platform_monotonic_now(&now_ns) != AULA_STATUS_OK) {
       return AULA_STATUS_IO_ERROR;
     }
     aula_rtsp_native_arm_keepalive(c, now_ns);
+    aula_rtsp_native_arm_stall(c, AULA_RTSP_NATIVE_MEDIA_SILENCE_SECONDS);
+    c->session_played = 1;
     return AULA_STATUS_OK;
   }
   return AULA_STATUS_STATE_ERROR;
@@ -130,10 +200,17 @@ static aula_status native_message(native_context *c, const aula_rtsp_message *m)
         status != AULA_STATUS_AGAIN ?
         aula_rtsp_native_schedule_reconnect(c, status) : status;
   }
+  /* A camera may send media just ahead of its answer to PLAY. */
+  if (c->state == NATIVE_PLAY) return AULA_STATUS_AGAIN;
   if (c->state != NATIVE_STREAMING) return AULA_STATUS_STATE_ERROR;
-  if (m->channel == 0U) return aula_rtsp_native_push_video(c, m->body);
-  if (m->channel == 2U) return aula_rtsp_native_push_audio(c, m->body);
-  if (m->channel == 1U || m->channel == 3U) return
+  if (m->channel == c->video_channel || m->channel == c->audio_channel)
+    aula_rtsp_native_note_media(c);
+  if (m->channel == c->video_channel)
+    return aula_rtsp_native_push_video(c, m->body);
+  if (m->channel == c->audio_channel)
+    return aula_rtsp_native_push_audio(c, m->body);
+  if (m->channel == c->video_rtcp_channel ||
+      m->channel == c->audio_rtcp_channel) return
       m->body.length <= AULA_SIPD_MAX_RTCP_PACKET_BYTES ? AULA_STATUS_AGAIN :
       AULA_STATUS_LIMIT_EXCEEDED;
   return AULA_STATUS_AGAIN;
@@ -151,6 +228,17 @@ static aula_status native_drain_messages(native_context *c, aula_bytes input) {
   return status;
 }
 
+/* Within a session a failed handshake costs one reconnect attempt. A camera
+ * that now offers other media stays a final error. */
+static aula_status native_handshake_failure(native_context *c,
+                                             aula_status status) {
+  if (status == AULA_STATUS_OK || status == AULA_STATUS_AGAIN ||
+      status == AULA_STATUS_UNSUPPORTED || c->session_played == 0 ||
+      c->stream_changed != 0 || c->state == NATIVE_STREAMING ||
+      c->state == NATIVE_CLOSED) return status;
+  return aula_rtsp_native_schedule_reconnect(c, status);
+}
+
 static aula_status native_read_stream(native_context *c) {
   uint8_t input[AULA_RTSP_STREAM_BUFFER_BYTES];
   aula_status status;
@@ -158,14 +246,17 @@ static aula_status native_read_stream(native_context *c) {
   size_t room;
   status = native_drain_messages(c, (aula_bytes){NULL, 0U});
   if (status == AULA_STATUS_OK) return status;
-  if (status != AULA_STATUS_AGAIN) return status;
+  if (status != AULA_STATUS_AGAIN) return native_handshake_failure(c, status);
+  /* A refused keepalive has just closed the connection for a reconnect. */
+  if (c->state == NATIVE_CLOSED) return status;
   room = aula_rtsp_stream_parser_room(c->parser);
   if (room == 0U) return aula_rtsp_native_schedule_reconnect(c, AULA_STATUS_LIMIT_EXCEEDED);
   received = read(c->fd, input, room);
   if (received < 0) return (errno == EAGAIN || errno == EWOULDBLOCK) ?
       AULA_STATUS_AGAIN : aula_rtsp_native_schedule_reconnect(c, AULA_STATUS_IO_ERROR);
   if (received == 0) return aula_rtsp_native_schedule_reconnect(c, AULA_STATUS_END);
-  return native_drain_messages(c, (aula_bytes){input, (size_t)received});
+  return native_handshake_failure(
+      c, native_drain_messages(c, (aula_bytes){input, (size_t)received}));
 }
 
 static aula_status native_prepare_pump(native_context *c,
@@ -173,6 +264,7 @@ static aula_status native_prepare_pump(native_context *c,
   aula_status status;
   *out_control_checked = 0;
   if (c == NULL || c->started == 0) return AULA_STATUS_STATE_ERROR;
+  if (c->reconnects_spent != 0) return AULA_STATUS_IO_ERROR;
   status = aula_rtsp_native_prepare_io(c);
   if (status != AULA_STATUS_OK) return status == AULA_STATUS_AGAIN ? status :
       aula_rtsp_native_schedule_reconnect(c, status);
@@ -185,7 +277,7 @@ static aula_status native_prepare_pump(native_context *c,
   return AULA_STATUS_OK;
 }
 
-static aula_status native_pump(native_context *c) {
+static aula_status native_pump_io(native_context *c) {
   aula_status status;
   int control_checked = 0;
   status = native_prepare_pump(c, &control_checked);
@@ -199,6 +291,16 @@ static aula_status native_pump(native_context *c) {
   if (c->video_ready != 0 || c->audio_ready != 0) return AULA_STATUS_OK;
   return control_checked != 0 || c->pending_length != 0U ?
       AULA_STATUS_AGAIN : native_read_stream(c);
+}
+
+static aula_status native_pump(native_context *c) {
+  aula_status status = native_pump_io(c);
+  uint64_t now_ns = 0U;
+  /* Checked after the read, so that waiting data counts first. */
+  if (status != AULA_STATUS_AGAIN || c->stall_deadline_ns == 0U ||
+      aula_platform_monotonic_now(&now_ns) != AULA_STATUS_OK ||
+      now_ns < c->stall_deadline_ns) return status;
+  return aula_rtsp_native_schedule_reconnect(c, AULA_STATUS_TIMEOUT);
 }
 
 static int native_discovery_timeout_ms(aula_deadline deadline) {
@@ -388,7 +490,9 @@ static aula_status native_stop(aula_media_backend *backend) {
   c->video_synchronized = 0;
   c->session_timeout_seconds = 0U; c->keepalive_cseq = 0U;
   c->keepalive_due_ns = 0U; c->keepalive_deadline_ns = 0U;
-  c->keepalive_pending = 0;
+  c->keepalive_pending = 0; c->keepalive_with_options = 0;
+  c->stall_deadline_ns = 0U; c->reconnect_attempts = 0U;
+  c->session_played = 0; c->stream_changed = 0; c->reconnects_spent = 0;
   aula_rtsp_native_clear_reorder(&c->video_reorder); aula_rtsp_native_clear_reorder(&c->audio_reorder);
   aula_aac_decoder_destroy(c->aac_decoder); c->aac_decoder = NULL; return AULA_STATUS_OK;
 }
@@ -431,7 +535,9 @@ aula_status aula_rtsp_native_discover_h264(
     status = native_start(&backend);
   }
   if (status == AULA_STATUS_OK) status = native_discovery_wait(context, deadline);
-  if (status == AULA_STATUS_OK) *out_capability = context->discovered_h264;
+  /* On a timeout this holds what the SDP named, if it arrived. */
+  if (status == AULA_STATUS_OK || status == AULA_STATUS_TIMEOUT)
+    *out_capability = context->discovered_h264;
   if (backend.vtable != NULL) backend.vtable->close(&backend);
   return status;
 }
@@ -448,8 +554,4 @@ aula_status aula_rtsp_native_backend_expect_h264(
   context->expected_h264 = *capability;
   context->expected_h264_present = 1;
   return AULA_STATUS_OK;
-}
-
-aula_status aula_rtsp_gst_process_backend_create(aula_media_backend *out) {
-  return aula_rtsp_native_backend_create(out);
 }

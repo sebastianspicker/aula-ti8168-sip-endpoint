@@ -6,7 +6,6 @@
 #include "aula_sipd/media_aac.h"
 #include "aula_sipd/platform.h"
 
-#define AULA_GST_MAX_RESTARTS 3U
 #define AULA_RTSP_MAX_HEADER_BYTES 8192U
 #define AULA_RTSP_MAX_BODY_BYTES 8192U
 #define AULA_RTSP_STREAM_BUFFER_BYTES \
@@ -17,17 +16,15 @@
 #define AULA_RTSP_NATIVE_RECONNECT_BASE_MS 100U
 #define AULA_RTSP_NATIVE_RECONNECT_MAX_MS 1000U
 #define AULA_RTSP_NATIVE_MAX_REORDER_PACKETS 32U
+#define AULA_RTSP_NATIVE_MAX_LATE_PACKETS 100U
+#define AULA_RTSP_NATIVE_MAX_BAD_PACKETS 50U
 #define AULA_RTSP_NATIVE_MAX_UDP_OPEN_ATTEMPTS 256U
 #define AULA_RTSP_NATIVE_MAX_UDP_DATAGRAMS_PER_CHANNEL 8U
 #define AULA_RTSP_NATIVE_DEFAULT_SESSION_TIMEOUT_SECONDS 30U
 #define AULA_RTSP_NATIVE_MAX_KEEPALIVE_INTERVAL_SECONDS 10U
 #define AULA_RTSP_NATIVE_KEEPALIVE_RESPONSE_SECONDS 5U
-
-typedef enum aula_rtsp_session_state {
-  AULA_RTSP_DISABLED = 0, AULA_RTSP_CONNECTING, AULA_RTSP_OPTIONS,
-  AULA_RTSP_DESCRIBE, AULA_RTSP_SETUP, AULA_RTSP_PLAY,
-  AULA_RTSP_STREAMING, AULA_RTSP_FAILED
-} aula_rtsp_session_state;
+#define AULA_RTSP_NATIVE_HANDSHAKE_STEP_SECONDS 5U
+#define AULA_RTSP_NATIVE_MEDIA_SILENCE_SECONDS 10U
 
 typedef struct aula_rtsp_uri {
   char text[320];
@@ -62,6 +59,11 @@ typedef struct native_reorder_state {
   native_reorder_packet packets[AULA_RTSP_NATIVE_MAX_REORDER_PACKETS];
   uint16_t expected_sequence;
   uint64_t gap_started_ns;
+  uint32_t ssrc;
+  uint16_t restart_sequence;   /* follows the last packet from far behind */
+  int restart_suspected;
+  uint32_t bad_packets;        /* in a row; more than the limit are an error */
+  uint32_t bad_since_frame;    /* since the last whole picture or sound; same limit */
   int expected_valid;
 } native_reorder_state;
 
@@ -97,6 +99,9 @@ typedef struct native_context {
   int use_udp;
   int discovery_only;
   int discovery_complete;
+  int session_played;     /* a PLAY succeeded since start */
+  int stream_changed;     /* the camera no longer offers the expected video */
+  int reconnects_spent;   /* the last allowed reconnect has failed */
   int expected_h264_present;
   uint16_t cseq;
   uint32_t session_timeout_seconds;
@@ -111,6 +116,7 @@ typedef struct native_context {
   uint32_t reconnect_limit;
   uint32_t reconnect_attempts;
   uint64_t reconnect_after_ns;
+  uint64_t stall_deadline_ns;
   uint64_t keepalive_due_ns;
   uint64_t keepalive_deadline_ns;
   uint64_t video_pts_ns;
@@ -123,9 +129,17 @@ typedef struct native_context {
   uint16_t video_rtcp_source_port;
   uint16_t audio_source_port;
   uint16_t audio_rtcp_source_port;
+  uint8_t video_channel;       /* interleaved channels of the SETUP answers */
+  uint8_t video_rtcp_channel;
+  uint8_t audio_channel;
+  uint8_t audio_rtcp_channel;
   int video_keyframe;
   int video_synchronized;
+  int video_gap;               /* the next packet follows a loss */
+  uint16_t video_position;     /* the sequence number for the depacketizer */
+  int video_dropping;          /* the rest of a picture that lost its start */
   int keepalive_pending;
+  int keepalive_with_options;
   native_reorder_state video_reorder;
   native_reorder_state audio_reorder;
   native_state state;
@@ -140,57 +154,15 @@ struct aula_rtsp_stream_parser {
   int message_active;
   uint32_t session_timeout_seconds;
   int session_timeout_present;
+  char transport[256];       /* of the last response; empty if it did not fit */
+  uint8_t channel_limit;     /* highest interleaved channel, at least 3 */
 };
 
-typedef struct aula_rtsp_gst_context {
-  aula_rtsp_uri video_uri;
-  aula_rtsp_uri setup_uri;
-  int rtsp_fd;
-  aula_child_process child;
-  aula_rtsp_stream_parser *parser;
-  aula_h264_depacketizer *depacketizer;
-  aula_h264_parameter_sets parameter_sets;
-  uint8_t pcm[320];
-  size_t pcm_length;
-  uint8_t *assembly;
-  uint8_t *video;
-  size_t assembly_length;
-  size_t video_length;
-  uint64_t audio_pts_ns;
-  uint64_t video_pts_ns;
-  uint32_t maximum_access_unit_bytes;
-  uint32_t maximum_pcm_frame_bytes;
-  uint32_t media_child_uid;
-  uint32_t media_child_gid;
-  uint32_t rtsp_cseq;
-  uint8_t h264_payload_type;
-  char pending_request[1024];
-  size_t pending_request_length;
-  size_t pending_request_offset;
-  char fixture_request[1024];
-  size_t fixture_request_length;
-  aula_rtsp_session_state pending_state;
-  aula_rtsp_session_state rtsp_state;
-  int video_ready;
-  int protocol_fixture;
-  int opened;
-  int started;
-  aula_media_health health;
-} aula_rtsp_gst_context;
-
-struct aula_rtsp_protocol_fixture { aula_rtsp_gst_context context; };
-
-aula_status aula_rtsp_drive_request(aula_rtsp_gst_context *context);
-aula_status aula_rtsp_flush_request(aula_rtsp_gst_context *context);
-aula_status aula_rtsp_consume_message(aula_rtsp_gst_context *context,
-                                        const aula_rtsp_message *message);
 int aula_rtsp_path_character(unsigned char character);
-int aula_rtsp_ipv4_literal_matches(const char *value, const uint8_t address[4]);
 int aula_rtsp_ipv4_is_loopback(const uint8_t address[4]);
 aula_status aula_rtsp_parse_authorized_uri(const char *uri,
                                              const char *authorized_ipv4,
                                              aula_rtsp_uri *out_uri);
-aula_status aula_rtsp_parse_local_uri(const char *uri, aula_rtsp_uri *out_uri);
 aula_status aula_rtsp_sdp_select_native_tracks(
     const aula_rtsp_uri *aggregate_uri, aula_bytes sdp,
     aula_rtsp_native_tracks *out_tracks);
@@ -226,6 +198,9 @@ aula_status aula_rtsp_native_schedule_reconnect(native_context *context,
                                                    aula_status cause);
 aula_status aula_rtsp_native_prepare_io(native_context *context);
 void aula_rtsp_native_arm_keepalive(native_context *context, uint64_t now_ns);
+void aula_rtsp_native_arm_stall(native_context *context, uint32_t seconds);
+/* Media arrived: the camera works, so its reconnects count anew. */
+void aula_rtsp_native_note_media(native_context *context);
 size_t aula_rtsp_stream_parser_room(const aula_rtsp_stream_parser *parser);
 int aula_rtsp_stream_parser_session_timeout(
     const aula_rtsp_stream_parser *parser, uint32_t *out_seconds);

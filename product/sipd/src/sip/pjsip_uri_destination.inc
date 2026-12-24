@@ -1,7 +1,5 @@
-#define AULA_PJSIP_NATIVE_HOST_BYTES 256U
-
 typedef struct pjsip_native_uri_destination {
-  char host[AULA_PJSIP_NATIVE_HOST_BYTES];
+  char host[AULA_PJSIP_HOST_BYTES];
   uint16_t port;
   aula_transport transport;
   int port_present;
@@ -38,11 +36,12 @@ static aula_status pjsip_uri_transport(const pjsip_uri *uri,
   return AULA_STATUS_OK;
 }
 
+/* Other parameters, such as ;ob in a Contact or ;ftag=1 in a route, do not
+ * change where a request goes. */
 static int pjsip_native_uri_parameters_supported(
     const pjsip_sip_uri *sip_uri) {
   return sip_uri->maddr_param.slen == 0 && sip_uri->ttl_param == -1 &&
          sip_uri->user_param.slen == 0 && sip_uri->method_param.slen == 0 &&
-         pj_list_empty(&sip_uri->other_param) &&
          pj_list_empty(&sip_uri->header_param);
 }
 

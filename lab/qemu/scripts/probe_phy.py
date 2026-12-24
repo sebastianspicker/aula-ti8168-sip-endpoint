@@ -11,11 +11,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from probe_support import (
-    listener,
-    qtest_arguments,
+    qemu_process,
     qtest_command,
     recv_line,
-    terminate_process,
 )
 
 MDIO = 0x4A100800
@@ -31,22 +29,14 @@ def options(addresses: tuple[int, int] | None) -> list[str]:
 
 @contextmanager
 def phy_process(qemu: Path, addresses: tuple[int, int] | None) -> Iterator[socket.socket]:
-    with tempfile.TemporaryDirectory(prefix="aula-phy-") as temporary:
-        path = Path(temporary) / "qtest.sock"
-        with listener(path) as server, tempfile.TemporaryFile(mode="w+") as log:
-            process = subprocess.Popen(
-                qtest_arguments(qemu, "ti8168-mediaboard", path, None) + options(addresses),
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, text=True,
-            )
-            try:
-                with server.accept()[0] as stream:
-                    stream.settimeout(5)
-                    yield stream
-            except (OSError, RuntimeError, ValueError) as error:
-                log.seek(0)
-                raise RuntimeError(f"{error}\nQEMU stderr: {log.read()}") from error
-            finally:
-                terminate_process(process)
+    with tempfile.TemporaryFile(mode="w+") as log:
+        try:
+            with qemu_process(qemu, "ti8168-mediaboard", log, qmp=False,
+                              extra=options(addresses)) as (_, stream, _):
+                yield stream
+        except (OSError, RuntimeError, ValueError) as error:
+            log.seek(0)
+            raise RuntimeError(f"{error}\nQEMU stderr: {log.read()}") from error
 
 
 def read(stream: socket.socket, address: int) -> int:

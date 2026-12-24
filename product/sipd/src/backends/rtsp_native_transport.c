@@ -4,6 +4,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -40,6 +41,8 @@ aula_status aula_rtsp_native_send(native_context *context, const char *method,
   context->pending_offset = 0U;
   context->pending_state = next_state;
   context->cseq++;
+  if (next_state != NATIVE_STREAMING) aula_rtsp_native_arm_stall(
+      context, AULA_RTSP_NATIVE_HANDSHAKE_STEP_SECONDS);
   return AULA_STATUS_OK;
 }
 
@@ -164,6 +167,7 @@ aula_status aula_rtsp_native_connect(native_context *context) {
   }
   context->fd = fd;
   context->state = NATIVE_CONNECTING;
+  aula_rtsp_native_arm_stall(context, AULA_RTSP_NATIVE_HANDSHAKE_STEP_SECONDS);
   return AULA_STATUS_OK;
 }
 
@@ -172,6 +176,12 @@ aula_status aula_rtsp_native_start_request(native_context *context) {
   socklen_t length = sizeof(error);
   if (context == NULL || context->state != NATIVE_CONNECTING) {
     return AULA_STATUS_STATE_ERROR;
+  }
+  if (context->pending_length != 0U) return AULA_STATUS_OK;
+  /* SO_ERROR reads zero while the connection is still being set up. */
+  {
+    struct pollfd descriptor = {context->fd, POLLOUT, 0};
+    if (poll(&descriptor, 1U, 0) == 0) return AULA_STATUS_AGAIN;
   }
   if (getsockopt(context->fd, SOL_SOCKET, SO_ERROR, &error, &length) != 0) {
     return AULA_STATUS_IO_ERROR;
@@ -248,6 +258,7 @@ static aula_status native_drain_udp_fd(native_context *context, int fd,
       }
       continue;
     }
+    aula_rtsp_native_note_media(context);
     status = video != 0 ? aula_rtsp_native_push_video(
         context, (aula_bytes){packet, (size_t)received}) :
         aula_rtsp_native_push_audio(context, (aula_bytes){packet, (size_t)received});

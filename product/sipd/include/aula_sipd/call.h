@@ -73,13 +73,11 @@ aula_status aula_call_get_backoff(const aula_call *call,
 /* May be configured only before the call is started. */
 aula_status aula_call_set_backoff_policy(aula_call *call,
                                            const aula_call_backoff *policy);
-aula_status aula_call_schedule_reconnect(aula_call *call,
-                                           uint32_t random_jitter_ms,
-                                           uint32_t *out_delay_ms);
-/* retry_after_ms is a bounded lower delay request; zero means unspecified. */
 aula_status aula_call_schedule_reconnect_with_retry_after(
     aula_call *call, uint32_t random_jitter_ms, uint32_t retry_after_ms,
     uint32_t *out_delay_ms);
+/* Counts redials from zero again, once a call has proved to last. */
+void aula_call_reset_backoff(aula_call *call);
 void aula_call_destroy(aula_call *call);
 
 #ifdef __cplusplus

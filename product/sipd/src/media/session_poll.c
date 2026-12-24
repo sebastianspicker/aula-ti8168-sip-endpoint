@@ -197,8 +197,9 @@ static int media_session_dtmf_rate_limited(const aula_media_session *session,
 }
 
 static uint32_t media_session_dtmf_start_timestamp(
-    const aula_media_session *session) {
-  uint32_t audio_timestamp = session->g711_packetizer.rtp_timestamp;
+    const aula_media_session *session, uint64_t now_ns) {
+  uint32_t audio_timestamp = session->g711_packetizer.rtp_timestamp +
+      aula_media_session_muted_samples_internal(session, now_ns);
   uint32_t distance;
   if (session->dtmf_timestamp_valid == 0) return audio_timestamp;
   distance = audio_timestamp - session->dtmf_next_timestamp;
@@ -231,7 +232,7 @@ aula_status aula_media_session_send_dtmf_internal(aula_media_session *session,
   }
   status = aula_dtmf_sender_get_active(session->dtmf_sender, &active);
   if (status == AULA_STATUS_END) {
-    uint32_t timestamp = media_session_dtmf_start_timestamp(session);
+    uint32_t timestamp = media_session_dtmf_start_timestamp(session, now_ns);
     status = aula_dtmf_sender_begin(session->dtmf_sender, digit,
                                      timestamp);
     if (status == AULA_STATUS_OK) {

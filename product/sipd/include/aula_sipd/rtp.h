@@ -106,12 +106,6 @@ typedef struct aula_rtp_session_policy {
   uint32_t maximum_packet_bytes;
 } aula_rtp_session_policy;
 
-typedef struct aula_rtp_rebind_authorization {
-  aula_rtp_source approved_peer;
-  uint64_t authorization_epoch;
-  const char *reason_code;
-} aula_rtp_rebind_authorization;
-
 typedef struct aula_rtp_remote_target_authorization {
   aula_rtp_remote_target approved_remote;
   uint64_t authorization_epoch;
@@ -144,13 +138,6 @@ aula_status aula_rtp_validate_source(const aula_rtp_source *locked_source,
 aula_status aula_rtp_identity_create(aula_bytes random_bytes,
                                        uint8_t payload_type,
                                        aula_rtp_identity *out_identity);
-aula_status aula_rtp_session_create(const aula_rtp_port_pair *ports,
-                                      const aula_rtp_identity *identity,
-                                      aula_rtp_session **out_session);
-aula_status aula_rtp_session_create_with_policy(const aula_rtp_port_pair *ports,
-                                                  const aula_rtp_identity *identity,
-                                                  const aula_rtp_session_policy *policy,
-                                                  aula_rtp_session **out_session);
 /*
  * Atomically searches and retains an RTP/RTCP reservation.  The returned
  * session owns the bound sockets until aula_rtp_session_destroy(); callers
@@ -170,16 +157,9 @@ aula_status aula_rtp_session_accept(aula_rtp_session *session,
                                       aula_rtp_packet *out_packet);
 aula_status aula_rtp_session_get_counters(const aula_rtp_session *session,
                                             aula_rtp_counters *out_counters);
-/* Rebinding requires authorization from the validated signaling path. */
-aula_status aula_rtp_session_authorize_rebind(aula_rtp_session *session,
-                                                const aula_rtp_rebind_authorization *authorization);
 aula_status aula_rtp_session_authorize_remote_target(
     aula_rtp_session *session,
     const aula_rtp_remote_target_authorization *authorization);
-/* Configures AES_CM_128_HMAC_SHA1_80 contexts after the remote target has
- * been authorized. Unsupported builds leave the session plaintext-only. */
-aula_status aula_rtp_session_configure_srtp(
-    aula_rtp_session *session, const aula_rtp_srtp_config *config);
 aula_status aula_rtp_session_poll(const aula_rtp_session *session,
                                     int *out_rtp_ready, int *out_rtcp_ready);
 aula_status aula_rtp_session_receive_rtp(aula_rtp_session *session,
@@ -199,9 +179,6 @@ aula_status aula_rtp_send_queue_create(const aula_rtp_pacing_config *config,
 aula_status aula_rtp_send_queue_enqueue(aula_rtp_send_queue *queue,
                                           const aula_rtp_packet *packet,
                                           uint64_t now_ns);
-aula_status aula_rtp_send_queue_dequeue(aula_rtp_send_queue *queue,
-                                          uint64_t now_ns,
-                                          aula_rtp_packet *out_packet);
 aula_status aula_rtp_send_queue_get_stats(const aula_rtp_send_queue *queue,
                                             aula_rtp_send_queue_stats *out_stats);
 /* Drops every queued packet without transferring it to a transport. */

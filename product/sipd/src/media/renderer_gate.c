@@ -51,6 +51,9 @@ aula_status aula_media_session_gate_renderer(
   required = required_renderer_capabilities(requested_capabilities);
   if (required == 0U) return AULA_STATUS_OK;
   if (renderer_is_ready(renderer, required) != 0) return AULA_STATUS_OK;
+  /* A renderer whose process has died can start again once it is released. */
+  release_renderer(renderer);
+  if (renderer_is_ready(renderer, required) != 0) return AULA_STATUS_OK;
   out_capabilities->video.direction = safe_without_renderer(requested_capabilities->video.direction);
   out_capabilities->audio.direction = safe_without_renderer(requested_capabilities->audio.direction);
   release_renderer(renderer);

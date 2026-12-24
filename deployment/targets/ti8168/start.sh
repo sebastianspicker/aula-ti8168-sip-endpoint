@@ -17,6 +17,7 @@ VENDOR_MEDIA_LIBRARY_PATH=/usr/lib/cbox
 VENDOR_MEDIA_LIBRARY=$VENDOR_MEDIA_LIBRARY_PATH/libcbox_media.so.0
 MEDIA_GATE_RECORD=$BASE/media-ready-gate
 RUNTIME_GATE_MARKER=/run/aula-ti8168-sip-endpoint-media-ready
+RESTARTS=/run/aula-ti8168-sip-endpoint-autostart.restarts
 IDENTITY=$BASE/live-identities
 AUTOSTART_ENABLED=$BASE/autostart-enabled
 AUTOSTART_TX=$BASE/autostart-transaction
@@ -28,7 +29,7 @@ rollback_candidate=
 owns_lock=0
 
 die() { printf '%s\n' "live-start: $*" >&2; exit 1; }
-usage() { printf '%s\n' "usage: $0 {start|stop|health|enable-autostart|disable-autostart} [--rollback-to VERSION]" >&2; exit 64; }
+usage() { printf '%s\n' "usage: $0 {start|stop|health|restart-crashed|enable-autostart|disable-autostart} [--rollback-to VERSION]" >&2; exit 64; }
 durability_barrier() { sync || die 'filesystem durability barrier failed'; }
 clear_transaction() { rm -f "$1"; durability_barrier; }
 mounted_from() {
@@ -123,24 +124,33 @@ while [ "$#" -gt 0 ]; do
         *) usage ;;
     esac
 done
-case $action in start|stop|health|enable-autostart|disable-autostart) ;; *) usage ;; esac
+case $action in start|stop|health|restart-crashed|enable-autostart|disable-autostart) ;; *) usage ;; esac
 case $rollback in '') ;; .|..|*[!A-Za-z0-9._-]*) die 'rollback version is unsafe' ;; esac
 [ "$activation_attempt" = 0 ] || [ "$internal_lock" = 1 ] || usage
 [ -z "${AULA_MEDIA_READY_GATE+x}" ] || die 'AULA_MEDIA_READY_GATE is not accepted by the live profile'
 
 acquire_lock() {
     if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    [ -d "$LOCK" ] && [ ! -L "$LOCK" ] || die 'live operation lock is unsafe'
     # A crash between mkdir and the pid write leaves an empty lock; reclaim it once it is stale.
-    if [ -d "$LOCK" ] && [ ! -L "$LOCK" ] && [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] &&
-       [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
-        rmdir "$LOCK" 2>/dev/null || true
-        if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    if [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] && [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
+        rm -f "$LOCK"/stale.*
+        (set -C; printf '%s\n' "$$" > "$LOCK/pid") 2>/dev/null || die 'another live operation is active'
+        return
     fi
     [ -f "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] || die 'another live operation is active'
-    pid=$(cat "$LOCK/pid"); case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
+    pid=$(cat "$LOCK/pid") || die 'another live operation is active'
+    case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
     kill -0 "$pid" 2>/dev/null && die 'another live operation is active'
-    rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || die 'stale live operation lock cannot be recovered'
-    mkdir "$LOCK" || die 'cannot acquire live operation lock'; printf '%s\n' "$$" > "$LOCK/pid"
+    # The owner is dead. Only one of several contenders can rename its record;
+    # one that got the record of a new owner instead puts it back.
+    mv "$LOCK/pid" "$LOCK/stale.$$" 2>/dev/null || die 'another live operation is active'
+    if [ "$(cat "$LOCK/stale.$$")" != "$pid" ]; then
+        mv "$LOCK/stale.$$" "$LOCK/pid"
+        die 'another live operation is active'
+    fi
+    printf '%s\n' "$$" > "$LOCK/pid"
+    rm -f "$LOCK/stale.$$"
 }
 release_lock() { rm -f "$LOCK/pid"; rmdir "$LOCK" 2>/dev/null || true; }
 cleanup_start() {
@@ -257,14 +267,22 @@ write_autostart_marker() {
     durability_barrier
 }
 disable_autostart() {
+    if [ ! -e "$AUTOSTART_ENABLED" ] && [ ! -L "$AUTOSTART_ENABLED" ] &&
+        ! grep -Fx "file:$AUTOSTART_ENABLED" "$JOURNAL" >/dev/null 2>&1; then return 0; fi
     require_secure_autostart_marker
     [ "$(grep -Fxc "file:$AUTOSTART_ENABLED" "$JOURNAL")" -eq 1 ] || die 'autostart marker is not uniquely journaled'
-    temporary=$(mktemp "$BASE/.live-owned-files.XXXXXX") || die 'cannot create journal temporary'
-    while IFS= read -r entry; do [ "$entry" = "file:$AUTOSTART_ENABLED" ] || printf '%s\n' "$entry" >> "$temporary"; done < "$JOURNAL"
-    chown 0:0 "$temporary"; chmod 0600 "$temporary"
-    rm -f "$AUTOSTART_ENABLED"
-    mv "$temporary" "$JOURNAL"
-    durability_barrier
+    write_autostart_tx disable-v1:prepared
+    finish_disabling_autostart
+}
+any_service_is_live() {
+    for service in device sip gateway web; do
+        pid=/var/run/aula-ti8168-sip-endpoint/$service.pid
+        [ -f "$pid" ] && [ ! -L "$pid" ] || continue
+        value=$(cat "$pid")
+        case $value in ''|*[!0-9]*) continue ;; esac
+        kill -0 "$value" 2>/dev/null && return 0
+    done
+    return 1
 }
 
 [ "$(id -u)" = 0 ] || die 'must run as root on the target'
@@ -338,6 +356,12 @@ case $action in
         exit 0
         ;;
     stop)
+        # First, so that autostart.sh does not take a service for a crashed one if
+        # this stop is cut off. It leaves everything alone if the file is unsafe.
+        if { [ ! -e "$RESTARTS" ] && [ ! -L "$RESTARTS" ]; } ||
+            { [ -f "$RESTARTS" ] && root_owned_not_writable "$RESTARTS"; }; then
+            printf 'stopped\n' > "$RESTARTS"
+        fi
         "$CURRENT/etc/init.d/S99aula" stop
         exit 0
         ;;
@@ -364,9 +388,20 @@ case $action in
         [ "$status" = 401 ] || die "unexpected unauthenticated /auth/session status: $status"
         printf '%s\n' 'live-start: service health passed'
         ;;
+    restart-crashed)
+        # For autostart.sh, which limits how often this happens.
+        run_media_ready_gate
+        "$CURRENT/etc/init.d/S99aula" restart-crashed || die 'a crashed service could not be restarted'
+        "$BASE/live-start.sh" health --internal-lock "$INTERNAL_LOCK" || die 'services are not healthy after the restart'
+        ;;
     start|enable-autostart)
         run_media_ready_gate
-        if ! AULA_VENDOR_MEDIA_READY_MARKER=$RUNTIME_GATE_MARKER "$CURRENT/etc/init.d/S99aula" start || ! "$0" health --internal-lock "$INTERNAL_LOCK"; then
+        if any_service_is_live; then
+            # Starting again would end a running call. A healthy installation only
+            # needs the steps below.
+            "$BASE/live-start.sh" health --internal-lock "$INTERNAL_LOCK" ||
+                die 'services are running but not healthy; nothing was changed: run stop, then start'
+        elif ! AULA_VENDOR_MEDIA_READY_MARKER=$RUNTIME_GATE_MARKER "$CURRENT/etc/init.d/S99aula" start || ! "$BASE/live-start.sh" health --internal-lock "$INTERNAL_LOCK"; then
             "$CURRENT/etc/init.d/S99aula" stop >/dev/null 2>&1 || true
             rm -f "$RUNTIME_GATE_MARKER"
             if [ "$activation_attempt" = 1 ]; then
@@ -378,8 +413,8 @@ case $action in
             fi
             die 'service health failed; active release was preserved for retry'
         fi
-        grep -Fx "mount:/run/aula-state:$BASE" "$JOURNAL" >/dev/null 2>&1 ||
-            printf '%s\n' "mount:/run/aula-state:$BASE" >> "$JOURNAL"
+        rm -f "$RESTARTS"
+        record "mount:/run/aula-state:$BASE"
         if [ "$action" = enable-autostart ]; then
             if [ -e "$AUTOSTART_ENABLED" ] || [ -L "$AUTOSTART_ENABLED" ]; then
                 require_secure_autostart_marker

@@ -63,6 +63,8 @@ def _ssh_options(session: LiveSession, known_hosts: Path, control_path: Path | N
         "-o", "PermitLocalCommand=no",
         "-o", "ClearAllForwardings=yes",
         "-o", "LogLevel=ERROR",
+        "-o", "ServerAliveInterval=15",
+        "-o", "ServerAliveCountMax=4",
     ]
     if control_path is not None:
         options += ["-o", f"ControlPath={control_path}"]
@@ -102,12 +104,14 @@ def _ssh_master(
     session: LiveSession, *, topology: Callable[..., None],
     scan_host_key: Callable[..., tuple[Path, list[str]]],
 ) -> Iterator[tuple[Path, Path]]:
-    with tempfile.TemporaryDirectory(prefix="ssh-", dir=_private_root(session)) as temporary:
+    # A socket below the session root exceeds the Unix socket path limit on macOS.
+    with tempfile.TemporaryDirectory(prefix="ssh-", dir=_private_root(session)) as temporary, \
+            tempfile.TemporaryDirectory(prefix="aula-ssh-") as sockets:
         directory = Path(temporary)
         os.chmod(directory, 0o700)
         topology(session, contact=True)
         known, _fingerprints = scan_host_key(session, directory)
-        control = directory / "control"
+        control = Path(sockets) / "control"
         target = f"{session.ssh_user}@{session.target_ipv4}"
         # Authentication is intentionally attached to the operator's terminal.
         _run(
@@ -335,6 +339,15 @@ def _certificate(session: LiveSession) -> tuple[Path, Path]:
                     path.unlink()
         raise
     return certificate, key
+
+
+def _require_certificate_lifetime(certificate: Path, *, runner: Callable[..., Any] = _run) -> None:
+    """Refuse to start when the session certificate could expire within the next hour."""
+    check = runner(
+        ["/usr/bin/openssl", "x509", "-in", str(certificate), "-noout", "-checkend", "3600"], check=False,
+    )
+    if check.returncode != 0:
+        raise CampaignError("the session certificate would expire during the reboot phase")
 
 
 class _PinnedHTTPSConnection(http.client.HTTPSConnection):

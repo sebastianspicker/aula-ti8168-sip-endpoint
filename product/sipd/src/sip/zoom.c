@@ -58,13 +58,6 @@ static int zoom_domain_is_valid(const char *value) {
   return value[length - 1U] != '-';
 }
 
-static int zoom_uri_has_crc_domain(const char *domain) {
-  size_t length = strcspn(domain, ":;");
-  /* Flawfinder: ignore - argument NUL-terminated */
-  return length == strlen(AULA_ZOOM_CRC_DOMAIN) &&
-         strncmp(domain, AULA_ZOOM_CRC_DOMAIN, length) == 0;
-}
-
 static const char *zoom_layout_command(aula_zoom_layout layout) {
   switch (layout) {
     case AULA_ZOOM_LAYOUT_GALLERY: return "";
@@ -202,44 +195,4 @@ aula_status aula_zoom_build_dial_target(
                  AULA_STATUS_OK
              ? AULA_STATUS_OK
              : zoom_output_error(output, AULA_STATUS_INTERNAL_ERROR);
-}
-
-aula_status aula_zoom_classify_dial_target(
-    const char *target_uri, aula_zoom_dial_target *out_target) {
-  aula_sip_dial_target target;
-  const char *domain;
-  if (target_uri == NULL || out_target == NULL) return AULA_STATUS_INVALID_ARGUMENT;
-  if (strstr(target_uri, "http:") != NULL || strstr(target_uri, "https:") != NULL ||
-      aula_sip_parse_dial_target(target_uri, &target) != AULA_STATUS_OK)
-    return AULA_STATUS_INVALID_DATA;
-  domain = strchr(target_uri + 4U, '@');
-  if (domain == NULL || domain[1] == '\0') return AULA_STATUS_INVALID_DATA;
-  ++domain;
-  (void)memset(out_target, 0, sizeof(*out_target));
-  out_target->profile = zoom_uri_has_crc_domain(domain)
-                            ? AULA_ZOOM_PROFILE_DIRECT_CRC
-                            : AULA_ZOOM_PROFILE_PRIVATE_LAB;
-  out_target->transport = target.transport;
-  out_target->port = target.port;
-  out_target->has_explicit_port = target.has_explicit_port;
-  return AULA_STATUS_OK;
-}
-
-aula_status aula_zoom_format_redacted_profile(
-    aula_zoom_profile profile, aula_mutable_bytes *output) {
-  const char *name;
-  int written;
-  if (output == NULL || output->data == NULL || output->capacity == 0U ||
-      !zoom_profile_is_valid(profile)) return AULA_STATUS_INVALID_ARGUMENT;
-  name = profile == AULA_ZOOM_PROFILE_DIRECT_CRC ? "direct_crc" :
-         profile == AULA_ZOOM_PROFILE_PROXY_REGISTRATION ? "proxy_registration" :
-         "private_lab";
-  written = snprintf((char *)output->data, output->capacity,
-                     "zoom_profile=%s target=redacted", name);
-  if (written < 0 || (size_t)written >= output->capacity) {
-    output->length = 0U;
-    return AULA_STATUS_LIMIT_EXCEEDED;
-  }
-  output->length = (size_t)written;
-  return AULA_STATUS_OK;
 }

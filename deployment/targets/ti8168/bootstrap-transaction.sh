@@ -5,7 +5,6 @@ BOOTSTRAP_TX=$BOOTSTRAP_ROOT/bootstrap-transaction
 BOOTSTRAP_CONFIG_STAGE=$BOOTSTRAP_ROOT/.gateway.conf.bootstrap
 BOOTSTRAP_TOKEN_STAGE=$BOOTSTRAP_ROOT/.bootstrap-token.bootstrap
 
-bootstrap_checkpoint() { :; }
 bootstrap_value_once() {
     awk -F: -v key="$1" '
         $1 == key { count++; value=substr($0, length(key) + 2) }
@@ -106,25 +105,22 @@ bootstrap_validate_journal() {
     fi
 }
 bootstrap_publish_file() {
-    stage=$1 destination=$2 present=$3 label=$4 checkpoint=$5
+    stage=$1 destination=$2 present=$3 label=$4
     if [ "$present" = 1 ]; then
         cmp -s "$stage" "$destination" || die "$label changed outside the bootstrap transaction"
         rm -f "$stage"
     else
         mv "$stage" "$destination" || die "cannot publish $label"
         durability_barrier
-        bootstrap_checkpoint "$checkpoint"
     fi
 }
 bootstrap_reconcile_journal() {
     [ -n "$BOOTSTRAP_JOURNAL" ] || return 0
     if [ "$bootstrap_config_record" != 1 ]; then
         bootstrap_record "file:$BOOTSTRAP_ROOT/gateway.conf"
-        bootstrap_checkpoint config-journaled
     fi
     if [ "$bootstrap_token_record" != 1 ]; then
         bootstrap_record "file:$BOOTSTRAP_ROOT/bootstrap-token"
-        bootstrap_checkpoint token-journaled
     fi
     [ "$(grep -Fxc "file:$BOOTSTRAP_ROOT/gateway.conf" "$BOOTSTRAP_JOURNAL")" = 1 ] &&
         [ "$(grep -Fxc "file:$BOOTSTRAP_ROOT/bootstrap-token" "$BOOTSTRAP_JOURNAL")" = 1 ] ||
@@ -138,9 +134,9 @@ complete_bootstrap_transaction() {
     bootstrap_validate_journal
     bootstrap_prepare_stages
     bootstrap_publish_file "$BOOTSTRAP_CONFIG_STAGE" "$BOOTSTRAP_ROOT/gateway.conf" \
-        "$bootstrap_config_present" 'gateway configuration' config-published
+        "$bootstrap_config_present" 'gateway configuration'
     bootstrap_publish_file "$BOOTSTRAP_TOKEN_STAGE" "$BOOTSTRAP_ROOT/bootstrap-token" \
-        "$bootstrap_token_present" 'bootstrap token' token-published
+        "$bootstrap_token_present" 'bootstrap token'
     bootstrap_reconcile_journal
     rm -f "$BOOTSTRAP_TX"; durability_barrier
     unset bootstrap_code

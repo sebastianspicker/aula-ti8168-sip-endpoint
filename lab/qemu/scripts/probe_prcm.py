@@ -18,12 +18,10 @@ from pathlib import Path
 from probe_hardware import INTC, TIMERS, HardwareProbe, unmask
 from probe_support import (
     check_exit,
-    listener,
+    qemu_process,
     qmp_response,
-    qtest_arguments,
     recv_line,
     send_json,
-    terminate_process,
 )
 
 CLKSEL = 0x48180390
@@ -32,33 +30,19 @@ CLKCTRL = 0x48181570
 
 @contextmanager
 def process(qemu: Path, extra: tuple[str, ...] = ()) -> Iterator[tuple[HardwareProbe, socket.socket]]:
-    with tempfile.TemporaryDirectory(prefix="aula-prcm-") as temporary:
-        qtest_path = Path(temporary) / "qtest.sock"
-        qmp_path = Path(temporary) / "qmp.sock"
-        with (listener(qtest_path) as qs, listener(qmp_path) as ms,
-              tempfile.TemporaryFile(mode="w+") as log):
-            child = subprocess.Popen(
-                qtest_arguments(qemu, "ti8168-mediaboard", qtest_path, qmp_path) + list(extra),
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=log, text=True,
-            )
-            try:
-                with qs.accept()[0] as qt, ms.accept()[0] as qm:
-                    qt.settimeout(5)
-                    qm.settimeout(5)
-                    json.loads(recv_line(qm))
-                    send_json(qm, {"execute": "qmp_capabilities"})
-                    if "return" not in qmp_response(qm):
-                        raise RuntimeError("QMP setup failed")
-                    yield HardwareProbe(qt), qm
-                    send_json(qm, {"execute": "quit"})
-                    if "return" not in qmp_response(qm):
-                        raise RuntimeError("QMP quit failed")
-                    check_exit(child, "PRCM probe", log)
-            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-                log.seek(0)
-                raise RuntimeError(f"{error}\nQEMU stderr: {log.read()}") from error
-            finally:
-                terminate_process(child)
+    with tempfile.TemporaryFile(mode="w+") as log:
+        try:
+            with qemu_process(qemu, "ti8168-mediaboard", log, qmp=True,
+                              extra=extra) as (child, qt, qm):
+                assert qm is not None
+                yield HardwareProbe(qt), qm
+                send_json(qm, {"execute": "quit"})
+                if "return" not in qmp_response(qm):
+                    raise RuntimeError("QMP quit failed")
+                check_exit(child, "PRCM probe", log)
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
+            log.seek(0)
+            raise RuntimeError(f"{error}\nQEMU stderr: {log.read()}") from error
 
 
 def cold_reset(qmp: socket.socket) -> None:

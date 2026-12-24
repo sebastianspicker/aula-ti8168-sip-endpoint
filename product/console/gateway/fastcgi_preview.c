@@ -17,11 +17,19 @@
 
 #define AULA_PREVIEW_CONNECT_TIMEOUT_MS 2000
 #define AULA_PREVIEW_LEASE_POLL_MS 1000
+/* Both limits can be shortened by the adapter test. */
+#ifndef AULA_PREVIEW_IDLE_MS
 #define AULA_PREVIEW_IDLE_MS 10000U
+#endif
+#ifndef AULA_PREVIEW_FIRST_PICTURE_MS
+#define AULA_PREVIEW_FIRST_PICTURE_MS 10000U
+#endif
 #define AULA_PREVIEW_ACCESS_UNIT_BYTES (2U * 1024U * 1024U)
 
 typedef struct preview_output {
   FCGX_Request *request;
+  aula_fastcgi_server *server;
+  const aula_gateway_request *api_request;
   int headers_written;
 } preview_output;
 
@@ -39,15 +47,21 @@ static void write_gateway_response(FCGX_Request *request,
                     response->body);
 }
 
-static void write_preview_error(FCGX_Request *request, unsigned int status,
-                                const char *code, const char *message) {
-  (void)FCGX_FPrintF(
-      request->out,
-      "Status: %u\r\nContent-Type: application/json\r\n"
-      "Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\n\r\n"
-      "{\"revision\":1,\"ok\":false,\"error\":{\"code\":\"%s\","
-      "\"message\":\"%s\"}}",
-      status, code, message);
+static void write_preview_error(FCGX_Request *request,
+                                aula_fastcgi_server *server,
+                                const aula_gateway_request *api_request,
+                                unsigned int status, const char *code,
+                                const char *message) {
+  aula_gateway_response response = {0};
+  response.status = status;
+  (void)snprintf(response.content_type, sizeof(response.content_type),
+                 "application/json");
+  (void)snprintf(response.body, sizeof(response.body),
+                 "{\"revision\":1,\"ok\":false,\"error\":{\"code\":\"%s\","
+                 "\"message\":\"%s\"}}",
+                 code, message);
+  write_gateway_response(request, &response);
+  aula_gateway_log_response(&server->gateway, api_request, &response, 0U);
 }
 
 int aula_fastcgi_is_preview_path(const char *path) {
@@ -158,6 +172,11 @@ static aula_status write_flv(void *context, aula_bytes bytes) {
       return AULA_STATUS_IO_ERROR;
     }
     output->headers_written = 1;
+    {
+      const aula_gateway_response started = {.status = 200U};
+      aula_gateway_log_response(&output->server->gateway, output->api_request,
+                                &started, 0U);
+    }
   }
   while (offset < bytes.length) {
     size_t remaining = bytes.length - offset;
@@ -256,29 +275,47 @@ static int preview_now_ms(uint64_t *milliseconds) {
   return 1;
 }
 
+static int send_keepalive(int descriptor, aula_preview_reader *reader,
+                          uint64_t now) {
+  uint8_t storage[AULA_PREVIEW_REQUEST_BYTES];
+  aula_mutable_bytes request = {storage, sizeof(storage), 0U};
+  if (aula_preview_reader_keepalive(reader, now, &request) != AULA_STATUS_OK)
+    return 0;
+  return request.length == 0U ||
+      send_all(descriptor, (aula_bytes){request.data, request.length});
+}
+
 static void pump_preview_connection(
     FCGX_Request *request, aula_fastcgi_server *server,
     const aula_gateway_preview_lease *lease, int descriptor,
     aula_preview_reader *reader, aula_preview_flv_mux *mux,
     preview_output *output) {
   uint8_t input[8192];
-  uint64_t last_input;
-  if (!preview_now_ms(&last_input)) return;
+  uint64_t connected_at;
+  uint64_t last_media;
+  uint64_t media_seen = 0U;
+  if (!preview_now_ms(&connected_at)) return;
+  last_media = connected_at;
   while (lease_is_valid(server, lease)) {
     int readiness = wait_for_preview_input(descriptor);
     uint64_t now;
     ssize_t received;
     if (readiness < 0) return;
-    if (readiness == 0) {
-      if (!preview_now_ms(&now) || now - last_input > AULA_PREVIEW_IDLE_MS) return;
-      continue;
-    }
-    if (!preview_now_ms(&last_input)) return;
+    /* Idle counts media only, so keepalive replies do not hold the slot. */
+    if (!preview_now_ms(&now) || now - last_media > AULA_PREVIEW_IDLE_MS ||
+        (!output->headers_written &&
+         now - connected_at > AULA_PREVIEW_FIRST_PICTURE_MS) ||
+        !send_keepalive(descriptor, reader, now)) return;
+    if (readiness == 0) continue;
     received = recv(descriptor, input, sizeof(input), 0);
     if (received > 0) {
       if (!pump_reader(descriptor, reader, mux, output,
                        (aula_bytes){input, (size_t)received})) return;
       if (output->headers_written && FCGX_FFlush(request->out) != 0) return;
+      if (aula_preview_reader_media_messages(reader) != media_seen) {
+        media_seen = aula_preview_reader_media_messages(reader);
+        if (!preview_now_ms(&last_media)) return;
+      }
       continue;
     }
     if (received == 0) {
@@ -290,10 +327,11 @@ static void pump_preview_connection(
 }
 
 static void stream_preview(FCGX_Request *request, aula_fastcgi_server *server,
+                           const aula_gateway_request *api_request,
                            const aula_gateway_preview_lease *lease) {
   aula_preview_reader *reader = NULL;
   aula_preview_flv_mux mux;
-  preview_output output = {request, 0};
+  preview_output output = {request, server, api_request, 0};
   int descriptor = -1;
   if (open_preview_source(server, &reader, &descriptor)) {
     aula_preview_flv_mux_init(&mux);
@@ -303,7 +341,8 @@ static void stream_preview(FCGX_Request *request, aula_fastcgi_server *server,
   if (descriptor >= 0) (void)close(descriptor);
   aula_preview_reader_destroy(reader);
   if (!output.headers_written) {
-    write_preview_error(request, 503U, "PREVIEW_SOURCE_UNAVAILABLE",
+    write_preview_error(request, server, api_request, 503U,
+                        "PREVIEW_SOURCE_UNAVAILABLE",
                         "local preview source is unavailable");
   }
 }
@@ -316,13 +355,15 @@ void aula_fastcgi_handle_preview(FCGX_Request *request,
   int reserved = reserve_preview(server, api_request, &lease, &response);
   if (reserved == 0) {
     write_gateway_response(request, &response);
+    aula_gateway_log_response(&server->gateway, api_request, &response, 0U);
     return;
   }
   if (reserved < 0) {
-    write_preview_error(request, 409U, "PREVIEW_SOURCE_BUSY",
+    write_preview_error(request, server, api_request, 409U,
+                        "PREVIEW_SOURCE_BUSY",
                         "local preview source is already in use");
     return;
   }
-  stream_preview(request, server, &lease);
+  stream_preview(request, server, api_request, &lease);
   release_preview(server);
 }

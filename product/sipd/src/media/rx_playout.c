@@ -36,6 +36,20 @@ static uint64_t playout_saturating_add(uint64_t left, uint64_t right) {
   return UINT64_MAX - left < right ? UINT64_MAX : left + right;
 }
 
+static int playout_is_due(const aula_rx_playout *playout, uint64_t now_ns) {
+  return now_ns >= playout->next_playout_ns ||
+      playout->count > AULA_RX_PLAYOUT_TARGET_PACKETS;
+}
+
+/* Counts from the due time, so that small delays do not add up.  After an
+ * early take or a stall of more than one interval the rhythm starts anew. */
+static uint64_t playout_following(const aula_rx_playout *playout, uint64_t now_ns) {
+  uint64_t due = playout_saturating_add(playout->next_playout_ns,
+                                        playout->packet_interval_ns);
+  return now_ns >= playout->next_playout_ns && due > now_ns ? due :
+      playout_saturating_add(now_ns, playout->packet_interval_ns);
+}
+
 void aula_rx_playout_init(aula_rx_playout *playout, uint64_t packet_interval_ns,
                            uint64_t reorder_hold_ns) {
   if (playout == NULL) return;
@@ -55,6 +69,13 @@ void aula_rx_playout_reset(aula_rx_playout *playout) {
   playout->reorder_hold_ns = hold;
 }
 
+void aula_rx_playout_restart(aula_rx_playout *playout) {
+  aula_rx_playout_stats stats = playout->stats;
+  aula_rx_playout_reset(playout);
+  playout->stats = stats;
+  playout->resync_pending = 1;
+}
+
 aula_status aula_rx_playout_push(aula_rx_playout *playout,
                                    const aula_rtp_packet *packet,
                                    uint64_t now_ns) {
@@ -72,11 +93,8 @@ aula_status aula_rx_playout_push(aula_rx_playout *playout,
       sequence_far(packet->header.sequence_number, playout->expected_sequence)) {
     /* A sequence restart or a stray packet: follow it instead of dropping
      * every packet until the stream wraps back. */
-    aula_rx_playout_stats stats = playout->stats;
-    aula_rx_playout_reset(playout);
-    playout->stats = stats;
+    aula_rx_playout_restart(playout);
     playout->stats.dropped_packets++;
-    playout->resync_pending = 1;
   }
   if (playout->have_expected_sequence != 0 &&
       sequence_before(packet->header.sequence_number, playout->expected_sequence)) {
@@ -127,9 +145,8 @@ uint64_t aula_rx_playout_next_action_ns(const aula_rx_playout *playout,
   uint64_t hold_until;
   if (playout == NULL || playout->have_expected_sequence == 0 ||
       playout->count == 0U) return UINT64_MAX;
-  if (now_ns < playout->next_playout_ns ||
-      find_sequence(playout, playout->expected_sequence) >= 0)
-    return playout->next_playout_ns;
+  if (!playout_is_due(playout, now_ns)) return playout->next_playout_ns;
+  if (find_sequence(playout, playout->expected_sequence) >= 0) return now_ns;
   oldest = oldest_packet(playout);
   if (oldest < 0) return playout->next_playout_ns;
   hold_until = playout_saturating_add(
@@ -148,7 +165,7 @@ aula_status aula_rx_playout_take(aula_rx_playout *playout, uint64_t now_ns,
   if (playout == NULL || out_packet == NULL || out_payload == NULL ||
       out_discontinuity == NULL) return AULA_STATUS_INVALID_ARGUMENT;
   *out_discontinuity = 0;
-  if (playout->have_expected_sequence == 0 || now_ns < playout->next_playout_ns) {
+  if (playout->have_expected_sequence == 0 || !playout_is_due(playout, now_ns)) {
     return AULA_STATUS_AGAIN;
   }
   slot = find_sequence(playout, playout->expected_sequence);
@@ -179,8 +196,7 @@ aula_status aula_rx_playout_take(aula_rx_playout *playout, uint64_t now_ns,
   playout->packets[(unsigned int)slot].payload_length = 0U;
   playout->count--;
   playout->expected_sequence = (uint16_t)(playout->expected_sequence + 1U);
-  playout->next_playout_ns = playout_saturating_add(
-      now_ns, playout->packet_interval_ns);
+  playout->next_playout_ns = playout_following(playout, now_ns);
   *out_discontinuity = discontinuity || playout->resync_pending;
   playout->resync_pending = 0;
   return AULA_STATUS_OK;

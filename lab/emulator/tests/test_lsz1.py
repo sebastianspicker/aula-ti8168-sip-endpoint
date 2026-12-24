@@ -147,6 +147,29 @@ class ModelTests(unittest.TestCase):
                         b'{"revision":2,"profile":"private_lab","media":"managed","path":"x"}'):
             self.assertTrue(self.ask(9, raw=payload, request_id=100)[0].flags & ERROR)
 
+    def test_returning_to_private_lab_restores_the_configured_transport(self):
+        _, value = self.ask(9, {"revision": 1, "profile": "zoom_direct", "media": "managed"}, 1)
+        self.assertEqual(value["tls"], "required")
+        _, value = self.ask(9, {"revision": 2, "profile": "private_lab", "media": "managed"}, 2)
+        self.assertEqual(value["tls"], "not_required")
+        self.assertEqual(self.ask(1)[1]["sip"]["transport"], "udp")
+
+    def test_diagnostics_follow_the_call_state(self):
+        def checks():
+            diagnostics = self.ask(7)[1]
+            self.assertEqual(diagnostics["state"], "not_ready")
+            return {name: check["state"] for name, check in diagnostics["checks"].items()}
+
+        self.assertEqual((checks()["sip_control"], checks()["media_readiness"]), ("not_ready", "unavailable"))
+        self.originate()
+        self.now += 3
+        self.assertEqual((checks()["sip_control"], checks()["media_readiness"]), ("not_ready", "not_ready"))
+        self.now += 1
+        self.assertEqual((checks()["sip_control"], checks()["media_readiness"]), ("ready", "not_ready"))
+        self.ask(3, request_id=2)
+        self.now += 1
+        self.assertEqual((checks()["sip_control"], checks()["media_readiness"]), ("not_ready", "unavailable"))
+
     def test_persistence_is_separate_and_safe(self):
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory) / "activity.json"

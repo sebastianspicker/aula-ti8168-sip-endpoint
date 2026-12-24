@@ -81,6 +81,10 @@ static aula_gateway_request base_request(const char *method, const char *path,
   return request;
 }
 
+/* A session is dated by when its password hash finished, so logins whose
+ * sessions are used afterwards leave a margin before the first request. */
+#define LOGIN_TIME 960U
+
 static int login(aula_gateway *gateway, const char *username, const char *password,
                  const char *client, uint64_t now, aula_gateway_response *response,
                  session_fixture *session) {
@@ -147,7 +151,7 @@ static void test_login_failures(aula_gateway *gateway) {
 static void test_login_success_shape(aula_gateway *gateway, session_fixture *viewer) {
   static aula_gateway_response response;
   static const char prefix[] = "{\"revision\":1,\"ok\":true,\"data\":{\"csrf_token\":\"";
-  GATEWAY_CHECK(login(gateway, "viewer_user", VIEWER_PASSWORD, "10.0.0.3", 1000U,
+  GATEWAY_CHECK(login(gateway, "viewer_user", VIEWER_PASSWORD, "10.0.0.3", LOGIN_TIME,
                       &response, viewer));
   GATEWAY_CHECK(response.status == 200U);
   GATEWAY_CHECK(strcmp(response.content_type, "application/json") == 0);
@@ -394,7 +398,7 @@ static void test_user_mutation_hashes_outside_lock(void) {
   GATEWAY_CHECK(aula_gateway_upsert_account(&gateway, "admin_user", OPERATOR_PASSWORD,
                                             AULA_GATEWAY_ROLE_ADMIN));
   gateway.account_revision = 1U;
-  GATEWAY_CHECK(login(&gateway, "admin_user", OPERATOR_PASSWORD, "10.0.1.1", 1000U, &response, &admin));
+  GATEWAY_CHECK(login(&gateway, "admin_user", OPERATOR_PASSWORD, "10.0.1.1", LOGIN_TIME, &response, &admin));
   request = base_request("POST", "/zoom/api/v1/users", 1001U);
   request.cookie = admin.cookie;
   request.csrf_token = admin.csrf;
@@ -443,7 +447,7 @@ int main(void) {
                                             AULA_GATEWAY_ROLE_OPERATOR));
   test_login_failures(&gateway);
   test_login_success_shape(&gateway, &viewer);
-  GATEWAY_CHECK(login(&gateway, "operator_user", OPERATOR_PASSWORD, "10.0.0.4", 1000U,
+  GATEWAY_CHECK(login(&gateway, "operator_user", OPERATOR_PASSWORD, "10.0.0.4", LOGIN_TIME,
                       &response, &operator_session));
   GATEWAY_CHECK(response.status == 200U && strstr(response.body, "\"role\":2}}") != NULL);
   test_status_requires_session_and_origin(&gateway, &viewer, &fake);

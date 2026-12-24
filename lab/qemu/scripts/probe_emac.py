@@ -12,7 +12,6 @@ executing an interrupt handler. The synthetic PHY slots and IDs are fixtures.
 
 from __future__ import annotations
 
-import json
 import socket
 import struct
 import subprocess
@@ -25,13 +24,11 @@ from pathlib import Path
 
 from probe_support import (
     check_exit,
-    listener,
+    qemu_process,
     qmp_response,
-    qtest_arguments,
     qtest_command,
     recv_line,
     send_json,
-    terminate_process,
 )
 
 EMAC = 0x4A100000
@@ -50,65 +47,40 @@ MAC = bytes.fromhex("025449383136")
 def emac_process(
     qemu: Path, *, legacy_dma_alias: bool = False
 ) -> Iterator[tuple[socket.socket, socket.socket]]:
-    with tempfile.TemporaryDirectory(prefix="aula-emac-") as name:
-        directory = Path(name)
-        qtest_path, qmp_path = directory / "qtest.sock", directory / "qmp.sock"
-        with listener(qtest_path) as qtest_server, listener(qmp_path) as qmp_server:
-            # A connected stream backend uses a network-order length prefix.
-            # Only this inherited socketpair transports Ethernet bytes.
-            host, backend = socket.socketpair()
+    # A connected stream backend uses a network-order length prefix.
+    # Only this inherited socketpair transports Ethernet bytes.
+    host, backend = socket.socketpair()
+    try:
+        host.settimeout(5)
+        extra = []
+        if legacy_dma_alias:
+            extra.extend(("-global", "ti8168-emac.legacy-dma-alias=on"))
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as log:
             try:
-                host.settimeout(5)
-                arguments = qtest_arguments(
-                    qemu,
-                    "ti8168-mediaboard",
-                    qtest_path,
-                    qmp_path,
+                with qemu_process(
+                    qemu, "ti8168-mediaboard", log, qmp=True,
                     nic=f"socket,fd={backend.fileno()},mac=02:54:49:38:31:36",
-                )
-                if legacy_dma_alias:
-                    arguments.extend(("-global", "ti8168-emac.legacy-dma-alias=on"))
-                with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as log:
-                    process = subprocess.Popen(
-                        arguments,
-                        pass_fds=(backend.fileno(),),
-                        stdin=subprocess.DEVNULL,
-                        stdout=subprocess.DEVNULL,
-                        stderr=log,
-                        text=True,
-                    )
+                    extra=extra, pass_fds=(backend.fileno(),),
+                ) as (process, qtest, qmp):
+                    assert qmp is not None
                     backend.close()
-                    try:
-                        with (
-                            qtest_server.accept()[0] as qtest,
-                            qmp_server.accept()[0] as qmp,
-                        ):
-                            qtest.settimeout(5)
-                            qmp.settimeout(5)
-                            json.loads(recv_line(qmp))
-                            send_json(qmp, {"execute": "qmp_capabilities"})
-                            response = qmp_response(qmp)
-                            if "return" not in response:
-                                raise RuntimeError(f"QMP setup failed: {response!r}")
-                            yield qtest, host
-                            send_json(qmp, {"execute": "quit"})
-                            qmp_response(qmp)
-                        check_exit(process, "EMAC qtest", log)
-                    except (
-                        OSError,
-                        RuntimeError,
-                        subprocess.SubprocessError,
-                        ValueError,
-                    ) as exc:
-                        log.flush()
-                        log.seek(0)
-                        details = log.read().strip()
-                        raise RuntimeError(f"{exc}\nQEMU stderr: {details}") from exc
-                    finally:
-                        terminate_process(process)
-            finally:
-                host.close()
-                backend.close()
+                    yield qtest, host
+                    send_json(qmp, {"execute": "quit"})
+                    qmp_response(qmp)
+                    check_exit(process, "EMAC qtest", log)
+            except (
+                OSError,
+                RuntimeError,
+                subprocess.SubprocessError,
+                ValueError,
+            ) as exc:
+                log.flush()
+                log.seek(0)
+                details = log.read().strip()
+                raise RuntimeError(f"{exc}\nQEMU stderr: {details}") from exc
+    finally:
+        host.close()
+        backend.close()
 
 
 def readl(qtest: socket.socket, address: int) -> int:

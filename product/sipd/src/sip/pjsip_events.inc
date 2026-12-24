@@ -1,144 +1,148 @@
-static int pjsip_copy_challenge_fields(aula_pjsip_dialog *dialog,
-                                       const pjsip_digest_challenge *digest) {
-  if (!pjsip_copy_text(dialog->realm, sizeof(dialog->realm), digest->realm) ||
-      !pjsip_copy_text(dialog->nonce, sizeof(dialog->nonce), digest->nonce) ||
-      !pjsip_copy_text(dialog->algorithm, sizeof(dialog->algorithm), digest->algorithm) ||
-      !pjsip_copy_text(dialog->qop, sizeof(dialog->qop), digest->qop)) return 0;
-  if (strcmp(dialog->algorithm, "SHA-256") != 0 || strcmp(dialog->qop, "auth") != 0) return 0;
-  if (digest->opaque.slen != 0 && !pjsip_copy_text(dialog->opaque, sizeof(dialog->opaque), digest->opaque)) return 0;
-  if (digest->opaque.slen == 0) dialog->opaque[0] = '\0';
-  return 1;
+/* What PJSIP reports about the transactions of a call. The invite session
+ * runs first, so an answer has its ACK before the endpoint sees it. */
+static uint32_t pjsip_retry_after_seconds(const pjsip_msg *message) {
+  const pjsip_retry_after_hdr *header = (const pjsip_retry_after_hdr *)
+      pjsip_msg_find_hdr(message, PJSIP_H_RETRY_AFTER, NULL);
+  return header == NULL || header->ivalue <= 0 ? 0U : (uint32_t)header->ivalue;
 }
 
-static void pjsip_publish_challenge(aula_pjsip_dialog *dialog, int proxy) {
-  dialog->challenge.realm = dialog->realm;
-  dialog->challenge.nonce = dialog->nonce;
-  dialog->challenge.opaque = dialog->opaque[0] == '\0' ? NULL : dialog->opaque;
-  dialog->challenge.algorithm = dialog->algorithm;
-  dialog->challenge.qop = dialog->qop;
-  dialog->challenge.proxy_challenge = proxy;
-}
-
-static int pjsip_fill_challenge(aula_pjsip_dialog *dialog, const pjsip_rx_data *rdata) {
-  pjsip_hdr_e header_type;
-  pjsip_www_authenticate_hdr *header;
-  const pjsip_digest_challenge *digest;
-  int proxy;
-  if (dialog == NULL || rdata == NULL || rdata->msg_info.msg == NULL) return 0;
-  proxy = rdata->msg_info.msg->line.status.code == 407;
-  header_type = proxy ? PJSIP_H_PROXY_AUTHENTICATE : PJSIP_H_WWW_AUTHENTICATE;
-  header = (pjsip_www_authenticate_hdr *)pjsip_msg_find_hdr(rdata->msg_info.msg, header_type, NULL);
-  if (header == NULL || pj_stricmp2(&header->scheme, "Digest") != 0) return 0;
-  digest = &header->challenge.digest;
-  if (!pjsip_copy_challenge_fields(dialog, digest)) return 0;
-  pjsip_publish_challenge(dialog, proxy);
-  return 1;
-}
-
-static void pjsip_discard_challenge(aula_pjsip_dialog *dialog) {
-  (void)pjsip_rx_data_free_cloned(dialog->pending_challenge);
-  dialog->pending_challenge = NULL;
-  (void)pjsip_tx_data_dec_ref(dialog->last_request);
-  dialog->last_request = NULL;
-}
-
-static pj_bool_t pjsip_handle_authentication_response(aula_pjsip_instance *instance, aula_pjsip_dialog *dialog, pjsip_rx_data *rdata) {
-  pjsip_transaction *transaction = pjsip_rdata_get_tsx(rdata);
+static void pjsip_emit_response_event(aula_pjsip_instance *instance,
+                                      aula_pjsip_dialog *dialog,
+                                      pjsip_transaction *transaction,
+                                      pjsip_rx_data *rdata) {
+  const pjsip_msg *message = rdata->msg_info.msg;
+  int code = message->line.status.code;
   aula_sip_event event;
-  if (dialog->pending_challenge != NULL) return PJ_TRUE;
-  if (transaction == NULL || transaction->last_tx == NULL || rdata->msg_info.len > (int)AULA_SIPD_MAX_SIP_MESSAGE_BYTES || !pjsip_fill_challenge(dialog, rdata) || pjsip_rx_data_clone(rdata, 0U, &dialog->pending_challenge) != PJ_SUCCESS) return PJ_FALSE;
-  pjsip_tx_data_add_ref(transaction->last_tx);
-  if (dialog->last_request != NULL) (void)pjsip_tx_data_dec_ref(dialog->last_request);
-  dialog->last_request = transaction->last_tx;
+  /* The peer is reachable over UDP. */
+  dialog->fallback_at_ns = 0U;
   (void)memset(&event, 0, sizeof(event));
-  event.kind = AULA_SIP_EVENT_DIGEST_CHALLENGE;
-  pjsip_fill_transaction(&event.transaction, transaction, AULA_SIP_TRANSACTION_ROLE_CLIENT, pjsip_response_method(dialog, rdata->msg_info.cseq), rdata->msg_info.cseq);
-  event.response.status_code = (uint16_t)rdata->msg_info.msg->line.status.code;
+  event.kind = code < 200 ? AULA_SIP_EVENT_PROVISIONAL :
+                            AULA_SIP_EVENT_FINAL_RESPONSE;
+  pjsip_fill_transaction(&event.transaction, transaction,
+                         AULA_SIP_TRANSACTION_ROLE_CLIENT,
+                         pjsip_response_method(dialog, rdata->msg_info.cseq),
+                         pjsip_portable_number(dialog, rdata->msg_info.cseq));
+  event.response.status_code = (uint16_t)code;
   event.response.cseq_number = event.transaction.cseq_number;
   event.response.cseq_method = event.transaction.method;
-  event.digest_challenge = &dialog->challenge;
-  if (pjsip_transport_from_rdata(rdata, &event.transport) != AULA_STATUS_OK || pjsip_emit_event(instance, dialog, &event) != AULA_STATUS_OK) pjsip_discard_challenge(dialog);
-  return PJ_TRUE;
-}
-
-static pj_bool_t pjsip_emit_response_event(aula_pjsip_instance *instance, aula_pjsip_dialog *dialog, pjsip_rx_data *rdata) {
-  aula_sip_event event;
-  (void)memset(&event, 0, sizeof(event));
-  event.kind = rdata->msg_info.msg->line.status.code < 200 ? AULA_SIP_EVENT_PROVISIONAL : AULA_SIP_EVENT_FINAL_RESPONSE;
-  pjsip_fill_transaction(&event.transaction, pjsip_rdata_get_tsx(rdata), AULA_SIP_TRANSACTION_ROLE_CLIENT, pjsip_response_method(dialog, rdata->msg_info.cseq), rdata->msg_info.cseq);
-  if (event.transaction.handle == NULL) return PJ_FALSE;
-  event.response.status_code = (uint16_t)rdata->msg_info.msg->line.status.code;
-  event.response.cseq_number = event.transaction.cseq_number;
-  event.response.cseq_method = event.transaction.method;
-  if (rdata->msg_info.msg->body != NULL) {
-    aula_bytes sdp;
-    if (pjsip_copy_sdp(dialog, rdata->msg_info.msg->body, &sdp) != AULA_STATUS_OK) return PJ_FALSE;
-    event.response.has_sdp = 1;
-    event.response.session_description = sdp;
+  if (code >= 300) {
+    event.response.retry_after_seconds = pjsip_retry_after_seconds(message);
+  } else if (transaction->method.id == PJSIP_INVITE_METHOD) {
+    /* The ACK could not be sent, and the end of the call is already queued. */
+    if (code >= 200 && dialog->closing != 0) return;
+    event.response.session_description = pjsip_received_sdp(rdata);
+    event.response.has_sdp =
+        event.response.session_description.length != 0U;
   }
-  if (pjsip_transport_from_rdata(rdata, &event.transport) != AULA_STATUS_OK) return PJ_FALSE;
+  if (pjsip_transport_from_rdata(rdata, &event.transport) != AULA_STATUS_OK)
+    return;
   (void)pjsip_emit_event(instance, dialog, &event);
-  return PJ_FALSE;
 }
 
-static pj_bool_t pjsip_on_rx_response(pjsip_rx_data *rdata) {
-  aula_pjsip_instance *instance = pjsip_callback_instance;
-  aula_pjsip_dialog *dialog;
-  pjsip_dialog *native_dialog;
-  int code;
-  if (instance == NULL || rdata == NULL) return PJ_FALSE;
-  native_dialog = pjsip_rdata_get_dlg(rdata);
-  if (native_dialog == NULL) return PJ_FALSE;
-  dialog = (aula_pjsip_dialog *)native_dialog->mod_data[instance->callback_module.id];
-  if (dialog == NULL || rdata->msg_info.cseq == NULL || rdata->msg_info.msg == NULL) return PJ_FALSE;
-  /* Session-timer refreshes are owned by invite usage and must not mutate the
-   * portable transaction/CSeq state machine. */
-  if (!pjsip_response_is_portable(dialog, rdata->msg_info.cseq))
-    return PJ_FALSE;
-  code = rdata->msg_info.msg->line.status.code;
-  if ((code == 401 || code == 407) && pjsip_handle_authentication_response(instance, dialog, rdata) == PJ_TRUE) return PJ_TRUE;
-  return pjsip_emit_response_event(instance, dialog, rdata);
-}
-
-static int pjsip_is_terminal_client_transport_event(const pjsip_transaction *transaction, const pjsip_event *event) {
-  return transaction->role == PJSIP_ROLE_UAC && event->type == PJSIP_EVENT_TSX_STATE && transaction->state == PJSIP_TSX_STATE_TERMINATED && (event->body.tsx_state.type == PJSIP_EVENT_TRANSPORT_ERROR || event->body.tsx_state.type == PJSIP_EVENT_TIMER);
-}
-
-static aula_sip_event_kind pjsip_terminal_event_kind(const pjsip_event *event) {
-  return event->body.tsx_state.type == PJSIP_EVENT_TIMER ? AULA_SIP_EVENT_TRANSACTION_TIMEOUT : AULA_SIP_EVENT_TRANSPORT_ERROR;
-}
-
-static void pjsip_emit_terminal_event(aula_pjsip_instance *instance, aula_pjsip_dialog *dialog, pjsip_transaction *transaction, aula_sip_event_kind kind) {
-  aula_sip_event terminal;
-  (void)memset(&terminal, 0, sizeof(terminal));
-  terminal.kind = kind;
-  pjsip_fill_transaction(&terminal.transaction, transaction, AULA_SIP_TRANSACTION_ROLE_CLIENT, transaction->method.id == PJSIP_INVITE_METHOD ? dialog->last_request_method : pjsip_method_from_native(&transaction->method), NULL);
-  terminal.transaction.cseq_number = transaction->cseq <= 0 ? 0U : (uint32_t)transaction->cseq;
-  terminal.transport = dialog->peer;
-  terminal.reason_code = kind == AULA_SIP_EVENT_TRANSACTION_TIMEOUT ? "transaction_timeout" : "transport_failure";
-  (void)pjsip_emit_event(instance, dialog, &terminal);
-}
-
-static void pjsip_on_tsx_state(pjsip_transaction *transaction, pjsip_event *event) {
-  aula_pjsip_instance *instance = pjsip_callback_instance;
-  pjsip_dialog *native_dialog;
-  aula_pjsip_dialog *dialog;
-  pjsip_rx_data *response;
-  aula_sip_event_kind terminal_kind;
-  if (instance == NULL || transaction == NULL || event == NULL) return;
-  if (transaction->role != PJSIP_ROLE_UAC || event->type != PJSIP_EVENT_TSX_STATE) return;
-  if (event->body.tsx_state.type == PJSIP_EVENT_RX_MSG) {
-    response = event->body.tsx_state.src.rdata;
-    if (response != NULL) (void)pjsip_on_rx_response(response);
+static void pjsip_client_transaction_failed(aula_pjsip_instance *instance,
+                                            aula_pjsip_dialog *dialog,
+                                            pjsip_transaction *transaction,
+                                            pjsip_event_id_e cause) {
+  pjsip_cseq_hdr cseq;
+  const char *reason_code = "transport_failure";
+  if (dialog->sending != 0) {
+    pjsip_queue_lost_connection(instance, dialog);
     return;
   }
-  if (!pjsip_is_terminal_client_transport_event(transaction, event)) return;
-  native_dialog = pjsip_tsx_get_dlg(transaction);
-  if (native_dialog == NULL) return;
-  dialog = (aula_pjsip_dialog *)native_dialog->mod_data[instance->callback_module.id];
+  if (pjsip_fallback_is_possible(instance, dialog) &&
+      (uint32_t)transaction->cseq == dialog->initial_invite_cseq &&
+      transaction->method.id == PJSIP_INVITE_METHOD) {
+    /* The invite session has ended with its INVITE, but the call goes on. */
+    pjsip_remove_terminal_event(instance, dialog);
+    dialog->fallback_at_ns = 1U;
+    return;
+  }
+  if (cause == PJSIP_EVENT_TIMER) reason_code = "transaction_timeout";
+#if defined(PJ_HAS_SSL_SOCK) && PJ_HAS_SSL_SOCK
+  if (transaction->transport_err == PJSIP_TLS_ECERTVERIF)
+    reason_code = AULA_SIP_REASON_CERTIFICATE_REJECTED;
+#endif
+  (void)memset(&cseq, 0, sizeof(cseq));
+  cseq.cseq = transaction->cseq;
+  cseq.method = transaction->method;
+  pjsip_emit_transaction_failure(
+      instance, dialog, transaction, pjsip_response_method(dialog, &cseq),
+      pjsip_portable_number(dialog, &cseq),
+      cause == PJSIP_EVENT_TIMER ? AULA_SIP_EVENT_TRANSACTION_TIMEOUT :
+                                   AULA_SIP_EVENT_TRANSPORT_ERROR,
+      reason_code);
+}
+
+/* Answers a request that pjsip_on_rx_request() has accepted. PJSIP can send
+ * the response only now that the transaction has seen the request. */
+static void pjsip_answer_accepted_request(aula_pjsip_dialog *dialog,
+                                          pjsip_transaction *transaction,
+                                          const pjsip_event *event) {
+  pjsip_tx_data *response = NULL;
+  pj_status_t status;
+  if (dialog->accepted_request != transaction ||
+      transaction->state != PJSIP_TSX_STATE_TRYING ||
+      event->body.tsx_state.type != PJSIP_EVENT_RX_MSG)
+    return;
+  dialog->accepted_request = NULL;
+  status = pjsip_dlg_create_response(dialog->dialog,
+                                     event->body.tsx_state.src.rdata, 200, NULL,
+                                     &response);
+  if (status == PJ_SUCCESS)
+    status = pjsip_dlg_send_response(dialog->dialog, transaction, response);
+  (void)pjsip_operation_status("answer-request", status);
+}
+
+/* RFC 3261 14.2 and 12.2.2. PJSIP leaves an INVITE without an answer before the
+ * call is established and after its end. Its transaction would stay for ever,
+ * and a CANCEL for it would fail an assertion in PJSIP. */
+static void pjsip_refuse_untimely_invite(pjsip_transaction *transaction,
+                                         const pjsip_event *event) {
+  pjsip_dialog *native = pjsip_tsx_get_dlg(transaction);
+  const pjsip_inv_session *invite =
+      native == NULL ? NULL : pjsip_dlg_get_inv_session(native);
+  pjsip_tx_data *response = NULL;
+  pj_status_t status;
+  int code;
+  if (native == NULL || transaction->role != PJSIP_ROLE_UAS ||
+      transaction->method.id != PJSIP_INVITE_METHOD ||
+      transaction->state != PJSIP_TSX_STATE_TRYING ||
+      event->body.tsx_state.type != PJSIP_EVENT_RX_MSG ||
+      (invite != NULL && invite->state == PJSIP_INV_STATE_CONFIRMED))
+    return;
+  code = invite == NULL || invite->state == PJSIP_INV_STATE_DISCONNECTED ?
+      PJSIP_SC_CALL_TSX_DOES_NOT_EXIST : PJSIP_SC_REQUEST_PENDING;
+  status = pjsip_dlg_create_response(native, event->body.tsx_state.src.rdata,
+                                     code, NULL, &response);
+  if (status == PJ_SUCCESS)
+    status = pjsip_dlg_send_response(native, transaction, response);
+  (void)pjsip_operation_status("refuse-invite", status);
+}
+
+static void pjsip_on_tsx_state(pjsip_transaction *transaction,
+                               pjsip_event *event) {
+  aula_pjsip_instance *instance = pjsip_callback_instance;
+  aula_pjsip_dialog *dialog;
+  pjsip_event_id_e cause;
+  if (transaction == NULL || event == NULL ||
+      event->type != PJSIP_EVENT_TSX_STATE)
+    return;
+  pjsip_refuse_untimely_invite(transaction, event);
+  dialog = pjsip_bound_dialog(instance, pjsip_tsx_get_dlg(transaction));
   if (dialog == NULL) return;
+  if (transaction->role == PJSIP_ROLE_UAS) {
+    pjsip_answer_accepted_request(dialog, transaction, event);
+    return;
+  }
+  /* Session refreshes belong to PJSIP and stay out of the call's own state. */
   if (!pjsip_transaction_is_portable(dialog, transaction)) return;
-  if (pjsip_schedule_tcp_fallback(instance, dialog, transaction) != 0) return;
-  terminal_kind = pjsip_terminal_event_kind(event);
-  pjsip_emit_terminal_event(instance, dialog, transaction, terminal_kind);
+  cause = event->body.tsx_state.type;
+  if (cause == PJSIP_EVENT_RX_MSG)
+    pjsip_emit_response_event(instance, dialog, transaction,
+                              event->body.tsx_state.src.rdata);
+  else if (transaction->state == PJSIP_TSX_STATE_TERMINATED &&
+           /* After a final response this is only the end of its retransmissions. */
+           event->body.tsx_state.prev_state < PJSIP_TSX_STATE_COMPLETED &&
+           (cause == PJSIP_EVENT_TRANSPORT_ERROR || cause == PJSIP_EVENT_TIMER))
+    pjsip_client_transaction_failed(instance, dialog, transaction, cause);
 }

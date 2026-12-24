@@ -8,6 +8,7 @@ import json
 import os
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -41,6 +42,26 @@ def stop(process: subprocess.Popen[bytes]) -> None:
         except subprocess.TimeoutExpired:
             process.kill()
             process.wait(timeout=2)
+
+
+def terminated(signum: int, _frame: object) -> None:
+    # Unwind instead of dying, so that the cleanup stops QEMU.
+    raise SystemExit(128 + signum)
+
+
+def emulator_sha256(path: Path) -> str:
+    # The emulator is not an input file and may exceed the input size limit.
+    fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"expected regular emulator file: {path}")
+        digest = hashlib.sha256()
+        with os.fdopen(fd, "rb", closefd=False) as stream:
+            while chunk := stream.read(1024 * 1024):
+                digest.update(chunk)
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
 
 
 def safe_option(value: str) -> str:
@@ -283,7 +304,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
             command.extend(("-global", "ti8168-synthetic-nand.id=" + hex(args.nand_id)))
         record["argv"] = command
         version = subprocess.run([str(qemu), "--version"], check=True, capture_output=True, text=True, timeout=10)
-        record["qemu"] = {"path": str(qemu), "sha256": sha256(regular(qemu)), "version": version.stdout.strip()}
+        record["qemu"] = {"path": str(qemu), "sha256": emulator_sha256(qemu), "version": version.stdout.strip()}
         record["timeout_seconds"] = args.timeout
         log = bytearray()
         found: dict[str, str] | None = None
@@ -386,6 +407,7 @@ def main() -> int:
     if (args.seed is None) != (args.seed_sha256 is None):
         parser.error("--seed and --seed-sha256 must be supplied together")
     args.output_dir = prepare_output(args.output_dir, container=True)
+    signal.signal(signal.SIGTERM, terminated)
     result = run(args)
     print(f"verified userspace reached; evidence: {result['directory']}")
     return 0

@@ -2,6 +2,7 @@
 
 #include "aula_sipd/log.h"
 
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -9,7 +10,9 @@
 #include <time.h>
 
 #define AULA_LOG_LINE_BYTES 1024U
-#define AULA_LOG_FIELD_BYTES 96U
+
+/* The logger whose level and budget apply to diagnostic lines, if any. */
+static aula_logger *diagnostic_logger;
 
 struct aula_logger {
   aula_log_config config;
@@ -25,71 +28,17 @@ static uint64_t logger_now_ns(void) {
   return ((uint64_t)now.tv_sec * UINT64_C(1000000000)) + (uint64_t)now.tv_nsec;
 }
 
-static int contains_sensitive_marker(const char *value) {
-  static const char *const markers[] = {"pass", "password", "meeting", "hostkey", "digest", "authorization", "token", "cookie", "call-id", "callid", "secret", "bearer", "sip"};
-  size_t marker_index;
-  char folded[AULA_LOG_FIELD_BYTES];
-  size_t length = 0U;
-  while (value[length] != '\0' && length + 1U < sizeof(folded)) {
-    unsigned char character = (unsigned char)value[length];
-    folded[length] = (char)((character >= (unsigned char)'A' && character <= (unsigned char)'Z') ? character + ((unsigned char)'a' - (unsigned char)'A') : character);
-    ++length;
-  }
-  folded[length] = '\0';
-  for (marker_index = 0U; marker_index < sizeof(markers) / sizeof(markers[0]); ++marker_index) if (strstr(folded, markers[marker_index]) != NULL) return 1;
-  return 0;
-}
-
-static int is_field_character(unsigned char character) {
-  return (character >= (unsigned char)'a' && character <= (unsigned char)'z') ||
-         (character >= (unsigned char)'A' && character <= (unsigned char)'Z') ||
-         (character >= (unsigned char)'0' && character <= (unsigned char)'9') ||
-         character == (unsigned char)'_' || character == (unsigned char)'-' ||
-         character == (unsigned char)':';
-}
-
-static int is_long_numeric_field(const char *value, size_t length) {
-  size_t index;
-  if (length < 8U) return 0;
-  for (index = 0U; index < length; ++index)
-    if (value[index] < '0' || value[index] > '9') return 0;
-  return 1;
-}
-
 static const char *level_name(aula_log_level level);
 
-static int is_safe_field(const char *value, int required) {
-  const char *start = value;
-  size_t length = 0U;
-  if (value == NULL) return required ? 0 : 1;
-  while (*value != '\0') {
-    unsigned char character = (unsigned char)*value;
-    if (!is_field_character(character)) return 0;
-    ++length;
-    if (length >= AULA_LOG_FIELD_BYTES) return 0;
-    ++value;
-  }
-  if (is_long_numeric_field(start, length)) return 0;
-  if (contains_sensitive_marker(start)) return 0;
-  return required ? (length != 0U) : 1;
-}
-
 static int format_event_line(char *line, size_t capacity, const aula_log_event *event,
-                             uint64_t now, const char *field_key,
-                             const char *field_value) {
+                             uint64_t now) {
   const char *correlation = event->correlation_id == NULL ? "-" : event->correlation_id;
   const char *state = event->call_state == NULL ? "-" : event->call_state;
   const char *reason = event->reason_code == NULL ? "-" : event->reason_code;
-  if (field_key == NULL)
-    return snprintf(line, capacity,
+  return snprintf(line, capacity,
                     "{\"level\":\"%s\",\"component\":\"%s\",\"event\":\"%s\",\"correlation_id\":\"%s\",\"call_state\":\"%s\",\"reason_code\":\"%s\",\"monotonic_ns\":%llu,\"rx_rendering\":false}",
                     level_name(event->level), event->component, event->event,
                     correlation, state, reason, (unsigned long long)now);
-  return snprintf(line, capacity,
-                  "{\"level\":\"%s\",\"component\":\"%s\",\"event\":\"%s\",\"correlation_id\":\"%s\",\"call_state\":\"%s\",\"reason_code\":\"%s\",\"monotonic_ns\":%llu,\"%s\":\"%s\",\"rx_rendering\":false}",
-                  level_name(event->level), event->component, event->event,
-                  correlation, state, reason, (unsigned long long)now,
-                  field_key, field_value);
 }
 
 static int is_one_of(const char *value, const char *const *allowed,
@@ -210,8 +159,21 @@ aula_status aula_log_create(const aula_log_config *config, aula_logger **out_log
   return AULA_STATUS_OK;
 }
 
-static aula_status log_write_internal(aula_logger *logger, const aula_log_event *event,
-                                       const char *field_key, const char *field_value) {
+/* Whether one more line of this level may be written now. */
+static aula_status admit_line(aula_logger *logger, aula_log_level level, uint64_t now) {
+  aula_status status;
+  if (level < logger->config.minimum_level) return AULA_STATUS_END;
+  status = prepare_interval(logger, now);
+  if (status != AULA_STATUS_OK) return status;
+  if (logger->emitted >= logger->config.maximum_events_per_interval) {
+    ++logger->suppressed;
+    return AULA_STATUS_AGAIN;
+  }
+  ++logger->emitted;
+  return AULA_STATUS_OK;
+}
+
+aula_status aula_log_write(aula_logger *logger, const aula_log_event *event) {
   char line[AULA_LOG_LINE_BYTES];
   uint64_t now;
   int written;
@@ -219,30 +181,28 @@ static aula_status log_write_internal(aula_logger *logger, const aula_log_event 
   if (logger == NULL) return AULA_STATUS_INVALID_ARGUMENT;
   status = validate_event(event);
   if (status != AULA_STATUS_OK) return status;
-  if (event->level < logger->config.minimum_level) return AULA_STATUS_OK;
   now = event->monotonic_ns == 0U ? logger_now_ns() : event->monotonic_ns;
-  status = prepare_interval(logger, now);
-  if (status != AULA_STATUS_OK) return status;
-  if (logger->emitted >= logger->config.maximum_events_per_interval) { ++logger->suppressed; return AULA_STATUS_AGAIN; }
-  written = format_event_line(line, sizeof(line), event, now, field_key, field_value);
+  written = format_event_line(line, sizeof(line), event, now);
   if (written < 0 || (size_t)written >= sizeof(line)) return AULA_STATUS_LIMIT_EXCEEDED;
-  ++logger->emitted;
-  return emit_line(logger, line, event->level);
+  status = admit_line(logger, event->level, now);
+  if (status == AULA_STATUS_END) return AULA_STATUS_OK;
+  return status == AULA_STATUS_OK ? emit_line(logger, line, event->level) : status;
 }
 
-aula_status aula_log_write(aula_logger *logger, const aula_log_event *event) {
-  return log_write_internal(logger, event, NULL, NULL);
-}
+void aula_log_use_for_diagnostics(aula_logger *logger) { diagnostic_logger = logger; }
 
-aula_status aula_log_write_field(aula_logger *logger, const aula_log_event *event,
-                                   const char *key, const char *redacted_value) {
-  static const char *const redacted_tokens[] = {"redacted", "present", "absent",
-    "enabled", "disabled", "accepted", "rejected", "unknown"};
-  if (logger == NULL || event == NULL || !is_safe_field(key, 1) ||
-      !is_one_of(redacted_value, redacted_tokens,
-                 sizeof(redacted_tokens) / sizeof(redacted_tokens[0]), 1))
-    return AULA_STATUS_SECURITY_ERROR;
-  return log_write_internal(logger, event, key, redacted_value);
+void aula_log_diagnostic(aula_log_level level, const char *format, ...) {
+  char line[AULA_LOG_LINE_BYTES];
+  va_list arguments;
+  int written;
+  if (diagnostic_logger != NULL &&
+      admit_line(diagnostic_logger, level, logger_now_ns()) != AULA_STATUS_OK) return;
+  va_start(arguments, format);
+  written = vsnprintf(line, sizeof(line), format, arguments);
+  va_end(arguments);
+  if (written < 0) return;
+  (void)fprintf(stderr, "aula-sipd: %s\n", line);
+  (void)fflush(stderr);
 }
 
 void aula_log_destroy(aula_logger *logger) {

@@ -29,6 +29,14 @@ void aula_rtsp_native_arm_keepalive(native_context *context, uint64_t now_ns) {
   context->keepalive_due_ns = native_saturating_add(now_ns, interval_ns);
 }
 
+void aula_rtsp_native_arm_stall(native_context *context, uint32_t seconds) {
+  uint64_t now_ns = 0U;
+  if (context == NULL ||
+      aula_platform_monotonic_now(&now_ns) != AULA_STATUS_OK) return;
+  context->stall_deadline_ns = native_saturating_add(
+      now_ns, (uint64_t)seconds * UINT64_C(1000000000));
+}
+
 static aula_status native_prepare_keepalive(native_context *context,
                                              uint64_t now_ns) {
   char headers[192];
@@ -57,7 +65,9 @@ static aula_status native_prepare_keepalive(native_context *context,
     return AULA_STATUS_LIMIT_EXCEEDED;
   }
   expected_cseq = context->cseq;
-  status = aula_rtsp_native_send(context, "GET_PARAMETER",
+  status = aula_rtsp_native_send(context,
+                                  context->keepalive_with_options != 0 ?
+                                      "OPTIONS" : "GET_PARAMETER",
                                   context->aggregate_uri.text, headers,
                                   NATIVE_STREAMING);
   if (status != AULA_STATUS_OK) return status;
@@ -111,9 +121,16 @@ aula_status aula_rtsp_native_reset_stream(native_context *context) {
   context->keepalive_due_ns = 0U;
   context->keepalive_deadline_ns = 0U;
   context->keepalive_pending = 0;
+  context->stall_deadline_ns = 0U;
   context->cseq = 1U;
   context->state = NATIVE_CLOSED;
   return AULA_STATUS_OK;
+}
+
+void aula_rtsp_native_note_media(native_context *context) {
+  aula_rtsp_native_arm_stall(context, AULA_RTSP_NATIVE_MEDIA_SILENCE_SECONDS);
+  context->reconnect_attempts = 0U;
+  context->health.last_error = AULA_STATUS_OK;
 }
 
 aula_status aula_rtsp_native_schedule_reconnect(native_context *context,
@@ -131,7 +148,8 @@ aula_status aula_rtsp_native_schedule_reconnect(native_context *context,
   }
   if (context->reconnect_attempts >= context->reconnect_limit) {
     context->health.last_error = cause;
-    return cause;
+    context->reconnects_spent = 1;
+    return AULA_STATUS_IO_ERROR;
   }
   shift = context->reconnect_attempts > 3U ? 3U : context->reconnect_attempts;
   delay_ms = AULA_RTSP_NATIVE_RECONNECT_BASE_MS << shift;
@@ -161,7 +179,7 @@ aula_status aula_rtsp_native_prepare_io(native_context *context) {
   }
   if (context->state == NATIVE_CONNECTING) {
     status = aula_rtsp_native_start_request(context);
-    if (status != AULA_STATUS_OK && status != AULA_STATUS_AGAIN) return status;
+    if (status != AULA_STATUS_OK) return status;
   }
   if (context->state == NATIVE_STREAMING) {
     status = aula_platform_monotonic_now(&now_ns);

@@ -184,10 +184,16 @@ static void test_parse_rejects_bad_media(void) {
                  "a=fmtp:96 " SDP_VIDEO_FMTP "\r\n%s", header, audio);
   AULA_CHECK_STATUS(aula_sdp_parse_offer(text_bytes(text), &session),
                     AULA_STATUS_INVALID_DATA);
-  /* Port zero (a rejected stream) is refused. */
+  /* An answer that turns video off is refused. So is an offer without audio. */
   (void)snprintf(text, sizeof(text),
                  "%sm=video 0 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
                  "a=fmtp:96 " SDP_VIDEO_FMTP "\r\n%s", header, audio);
+  AULA_CHECK_STATUS(aula_sdp_parse_answer(text_bytes(text), &session),
+                    AULA_STATUS_INVALID_DATA);
+  (void)snprintf(text, sizeof(text),
+                 "%sm=video 40000 RTP/AVP 96\r\na=rtpmap:96 H264/90000\r\n"
+                 "a=fmtp:96 " SDP_VIDEO_FMTP "\r\n"
+                 "m=audio 0 RTP/AVP 0\r\n", header);
   AULA_CHECK_STATUS(aula_sdp_parse_offer(text_bytes(text), &session),
                     AULA_STATUS_INVALID_DATA);
   /* A video section without H.264 is an unsupported offer, not bad data. */

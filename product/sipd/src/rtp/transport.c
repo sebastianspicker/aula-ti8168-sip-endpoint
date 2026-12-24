@@ -341,6 +341,15 @@ aula_status aula_rtp_source_from_sockaddr(const struct sockaddr_storage *address
   return aula_rtp_source_is_valid(out_source) ? AULA_STATUS_OK : AULA_STATUS_INVALID_DATA;
 }
 
+/* An interface restart, a DHCP renewal or a firewall reload passes; the packet
+ * is lost like any other.  The media session ends a call whose sends keep
+ * failing. */
+static int aula_rtp_send_error_is_temporary(int error) {
+  return error == EAGAIN || error == EWOULDBLOCK || error == EINTR ||
+      error == ENOBUFS || error == ENOMEM || error == ENETUNREACH ||
+      error == EHOSTUNREACH || error == ENETDOWN || error == EPERM;
+}
+
 aula_status aula_rtp_send_to_address(int socket_fd, const uint8_t *target_address,
                                               uint8_t target_address_length, uint16_t target_port,
                                               aula_bytes packet) {
@@ -356,7 +365,7 @@ aula_status aula_rtp_send_to_address(int socket_fd, const uint8_t *target_addres
   if (status != AULA_STATUS_OK) return status;
   written = sendto(socket_fd, packet.data, packet.length, 0,
                    (const struct sockaddr *)&address, address_length);
-  if (written < 0) return (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) ?
+  if (written < 0) return aula_rtp_send_error_is_temporary(errno) ?
       AULA_STATUS_AGAIN : AULA_STATUS_IO_ERROR;
   return (size_t)written == packet.length ? AULA_STATUS_OK : AULA_STATUS_IO_ERROR;
 }

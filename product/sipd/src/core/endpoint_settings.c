@@ -155,7 +155,8 @@ static aula_status settings_validate_public_profile_baseline(
                ? AULA_STATUS_OK
                : AULA_STATUS_CONFIGURATION_ERROR;
   }
-  return settings_sip_uri_is_valid(view->sip_registrar_uri)
+  return settings_sip_uri_is_valid(view->sip_registrar_uri) &&
+                 aula_sip_registrar_uri_is_valid(view->sip_registrar_uri)
              ? AULA_STATUS_OK
              : AULA_STATUS_CONFIGURATION_ERROR;
 }
@@ -182,7 +183,7 @@ aula_status endpoint_settings_validate_candidate(
     status = settings_validate_proxy_credentials(endpoint);
     if (status != AULA_STATUS_OK) return status;
   }
-  return endpoint->dialog == NULL ? AULA_STATUS_OK : AULA_STATUS_STATE_ERROR;
+  return endpoint_is_quiet(endpoint) ? AULA_STATUS_OK : AULA_STATUS_STATE_ERROR;
 }
 
 static aula_status settings_split_parent_path(const char *path, char *parent,

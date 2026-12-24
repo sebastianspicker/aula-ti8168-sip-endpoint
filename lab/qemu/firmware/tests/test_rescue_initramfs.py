@@ -3,11 +3,14 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
+import signal
 import stat
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -183,6 +186,57 @@ class RescueArchiveTests(unittest.TestCase):
         self.document["files"].append({"path": "bin", "kind": "file", "sha256": "0" * 64})
         with self.assertRaises((OSError, ValueError)):
             self.pack()
+
+    def fake_qemu(self, body: str) -> Path:
+        path = self.base / "fake-qemu"
+        path.write_text('#!/bin/sh\n[ "$1" = --version ] && { echo fake; exit 0; }\n' + body + "\n")
+        path.chmod(0o700)
+        return path
+
+    def runner_arguments(self, qemu: Path) -> list[str]:
+        self.save()
+        return ["--qemu", str(qemu), "--inputs", str(self.inputs),
+                "--output-dir", str(self.base / "runs"), "--append", "console=ttyO2"]
+
+    def test_emulator_binary_is_not_bound_by_the_input_size_limit(self) -> None:
+        qemu = self.fake_qemu("exit 0")
+        os.truncate(qemu, 65 * 1024 * 1024)
+        code = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import run_original; "
+                "run_original.prepare_output = lambda path, **_: path; run_original.main()")
+        result = subprocess.run([sys.executable, "-B", "-c", code, str(Path(__file__).resolve().parents[1]),
+                                 *self.runner_arguments(qemu)], capture_output=True, text=True,
+                                check=False, timeout=30)
+        self.assertIn("without verified rescue userspace markers", result.stderr)
+
+    def test_terminating_the_runner_stops_qemu(self) -> None:
+        pid_file = self.base / "qemu.pid"
+        qemu = self.fake_qemu(f"echo $$ > {shlex.quote(str(pid_file))}.new\n"
+                              f"mv {shlex.quote(str(pid_file))}.new {shlex.quote(str(pid_file))}\n"
+                              "exec sleep 30")
+        code = ("import sys; sys.path.insert(0, sys.argv.pop(1)); import run_original; "
+                "run_original.prepare_output = lambda path, **_: path; run_original.main()")
+        runner = subprocess.Popen([sys.executable, "-B", "-c", code, str(Path(__file__).resolve().parents[1]),
+                                   *self.runner_arguments(qemu)],
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        try:
+            deadline = time.monotonic() + 15
+            while not pid_file.exists():
+                self.assertIsNone(runner.poll(), "runner ended before starting QEMU")
+                self.assertLess(time.monotonic(), deadline, "fake QEMU did not start")
+                time.sleep(0.02)
+            pid = int(pid_file.read_text())
+            runner.terminate()
+            runner.wait(timeout=10)
+        finally:
+            if runner.poll() is None:
+                runner.kill()
+                runner.wait(timeout=5)
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        os.kill(pid, signal.SIGKILL)
+        self.fail("QEMU kept running after the runner was terminated")
 
 
 class RunReceiptTests(unittest.TestCase):

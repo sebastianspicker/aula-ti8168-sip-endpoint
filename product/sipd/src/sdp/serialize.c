@@ -26,12 +26,13 @@ static const char *aula_sdp_codec_name(aula_sdp_codec_kind kind) {
   }
 }
 
+/* The two G.711 variants keep the order of the list, which is the preference. */
 static int aula_sdp_codec_order(aula_sdp_codec_kind kind) {
   switch (kind) {
     case AULA_SDP_CODEC_H264: return 0;
-    case AULA_SDP_CODEC_PCMU: return 1;
-    case AULA_SDP_CODEC_PCMA: return 2;
-    case AULA_SDP_CODEC_TELEPHONE_EVENT: return 3;
+    case AULA_SDP_CODEC_PCMU:
+    case AULA_SDP_CODEC_PCMA: return 1;
+    case AULA_SDP_CODEC_TELEPHONE_EVENT: return 2;
     default: return -1;
   }
 }
@@ -62,7 +63,7 @@ static aula_status aula_sdp_append_media_description(const aula_sdp_stored_media
   written = snprintf(line, sizeof(line), "m=%s %u %s", name,
                      (unsigned int)media->value.rtp_port, profile);
   if (written < 0 || (size_t)written >= sizeof(line)) return AULA_STATUS_INTERNAL_ERROR;
-  for (rank = 0; rank < 4; ++rank) {
+  for (rank = 0; rank < 3; ++rank) {
     for (index = 0U; index < media->value.codec_count; ++index) {
       int extension;
       if (aula_sdp_codec_order(media->codecs[index].kind) != rank) continue;
@@ -173,7 +174,7 @@ static aula_status aula_sdp_append_media_codecs(const aula_sdp_stored_media *med
                                                    aula_mutable_bytes *output) {
   size_t index;
   int rank;
-  for (rank = 0; rank < 4; ++rank) {
+  for (rank = 0; rank < 3; ++rank) {
     for (index = 0U; index < media->value.codec_count; ++index) {
       aula_status status;
       if (aula_sdp_codec_order(media->codecs[index].kind) != rank) continue;
@@ -199,6 +200,40 @@ static aula_status aula_sdp_serialize_media(const aula_sdp_stored_media *media,
   return status == AULA_STATUS_OK ? aula_sdp_serialize_feedback(media, output) : status;
 }
 
+/* A section we do not take, answered with port zero (RFC 3264). */
+static aula_status aula_sdp_append_refused(const aula_sdp_section *section,
+                                             aula_mutable_bytes *output) {
+  char line[AULA_SDP_MAX_LINE_BYTES];
+  int written = snprintf(line, sizeof(line), "m=%s 0 %s %s\r\n", section->name,
+                         section->protocol, section->format);
+  if (written < 0 || (size_t)written >= sizeof(line))
+    return AULA_STATUS_INTERNAL_ERROR;
+  return aula_sdp_append(output, line);
+}
+
+/* An answer keeps the order of the offer; our own offers list no sections. */
+static aula_status aula_sdp_serialize_sections(const aula_sdp_session *session,
+                                                 aula_mutable_bytes *output) {
+  aula_status status = AULA_STATUS_OK;
+  size_t index;
+  if (session->section_count == 0U) {
+    status = aula_sdp_serialize_media(&session->video, "video", output);
+    return status == AULA_STATUS_OK ?
+        aula_sdp_serialize_media(&session->audio, "audio", output) : status;
+  }
+  for (index = 0U; status == AULA_STATUS_OK && index < session->section_count;
+       ++index) {
+    const aula_sdp_section *section = &session->sections[index];
+    if (section->kind == AULA_SDP_SECTION_VIDEO)
+      status = aula_sdp_serialize_media(&session->video, "video", output);
+    else if (section->kind == AULA_SDP_SECTION_AUDIO)
+      status = aula_sdp_serialize_media(&session->audio, "audio", output);
+    else
+      status = aula_sdp_append_refused(section, output);
+  }
+  return status;
+}
+
 aula_status aula_sdp_serialize(const aula_sdp_session *session,
                                  aula_mutable_bytes *output) {
   aula_status status;
@@ -210,7 +245,8 @@ aula_status aula_sdp_serialize(const aula_sdp_session *session,
       aula_sdp_validate_local_ipv4(session->connection_address) != AULA_STATUS_OK) {
     return AULA_STATUS_INVALID_DATA;
   }
-  status = aula_sdp_validate_media(&session->video, 1);
+  status = session->video_off ? AULA_STATUS_OK :
+      aula_sdp_validate_media(&session->video, 1);
   if (status != AULA_STATUS_OK) {
     return status;
   }
@@ -232,10 +268,7 @@ aula_status aula_sdp_serialize(const aula_sdp_session *session,
     status = aula_sdp_append(output, "t=0 0\r\n");
   }
   if (status == AULA_STATUS_OK) {
-    status = aula_sdp_serialize_media(&session->video, "video", output);
-  }
-  if (status == AULA_STATUS_OK) {
-    status = aula_sdp_serialize_media(&session->audio, "audio", output);
+    status = aula_sdp_serialize_sections(session, output);
   }
   return status;
 }

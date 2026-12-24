@@ -22,6 +22,14 @@ typedef struct aula_sdp_receive_media {
 const aula_sdp_receive_media *aula_sdp_negotiated_get_receive_media(
     const aula_sdp_negotiated_session *session, int video);
 
+/* Whether the peer made the offer, and with it chose the payload numbers. */
+int aula_sdp_negotiated_answers_remote_offer(
+    const aula_sdp_negotiated_session *session);
+
+/* Whether the peer's offer turned video off. The video part is then empty and
+ * inactive. */
+int aula_sdp_negotiated_video_is_off(const aula_sdp_negotiated_session *session);
+
 aula_status aula_sdp_negotiate_remote_answer_direct_crc(
     const aula_sdp_session *local_offer, aula_bytes remote_answer,
     aula_sdp_negotiated_session **out_negotiated);

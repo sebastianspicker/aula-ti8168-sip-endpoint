@@ -110,7 +110,7 @@ static void adapter_set_limit_defaults(aula_sip_adapter *adapter) {
   if (adapter->endpoint.limits.maximum_header_count == 0U)
     adapter->endpoint.limits.maximum_header_count = 128U;
   if (adapter->endpoint.limits.maximum_transaction_count == 0U)
-    adapter->endpoint.limits.maximum_transaction_count = 16U;
+    adapter->endpoint.limits.maximum_transaction_count = 64U;
   if (adapter->endpoint.limits.maximum_dialog_count == 0U)
     adapter->endpoint.limits.maximum_dialog_count = 2U;
   if (adapter->endpoint.limits.maximum_digest_challenges_per_dialog == 0U)

@@ -1,12 +1,12 @@
+#include "aula_sipd/log.h"
 #include "sdp_internal.h"
 #include "../media/h264_profile_private.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static aula_status aula_sdp_copy_h264_evidence(aula_sdp_h264_evidence *evidence,
-                                                  const char *fmtp) {
+aula_status aula_sdp_copy_h264_evidence(aula_sdp_h264_evidence *evidence,
+                                          const char *fmtp) {
   char copy[AULA_SDP_MAX_FMTP_BYTES];
   char *field;
   if (evidence == NULL || !aula_sdp_h264_fmtp_is_compatible(fmtp) ||
@@ -23,6 +23,10 @@ static aula_status aula_sdp_copy_h264_evidence(aula_sdp_h264_evidence *evidence,
     char *equals;
     while (*field == ' ') {
       ++field;
+    }
+    if (*field == '\0') {
+      field = strtok(NULL, ";");
+      continue;
     }
     equals = strchr(field, '=');
     if (equals == NULL) {
@@ -57,6 +61,8 @@ static int aula_sdp_codec_matches(const aula_sdp_codec *left,
       right->format_parameters == NULL) {
     return 0;
   }
+  /* The events each side lists are those it can receive; they may differ. */
+  if (left->kind == AULA_SDP_CODEC_TELEPHONE_EVENT) return 1;
   if (left->kind == AULA_SDP_CODEC_H264) {
     (void)memset(&left_h264, 0, sizeof(left_h264));
     (void)memset(&right_h264, 0, sizeof(right_h264));
@@ -88,13 +94,15 @@ static const aula_sdp_codec *aula_sdp_find_matching_codec(
 
 static aula_status aula_sdp_authorize_negotiated_targets(
     const aula_sdp_session *local, const aula_sdp_session *remote,
-    const aula_sdp_stored_media *remote_media, const char **out_rtcp_address) {
+    const aula_sdp_stored_media *remote_media, uint16_t rtcp_port,
+    const char **out_rtcp_address) {
+  const char *rtp_address = aula_sdp_media_address(remote, remote_media);
   const char *rtcp_address = remote_media->rtcp_address[0] == '\0' ?
-                                 remote->connection_address : remote_media->rtcp_address;
-  if (aula_sdp_authorize_remote_ipv4(local, remote->connection_address,
+                                 rtp_address : remote_media->rtcp_address;
+  if (aula_sdp_authorize_remote_ipv4(local, rtp_address,
                                       remote_media->value.rtp_port, 0) != AULA_STATUS_OK ||
       aula_sdp_authorize_remote_ipv4(local, rtcp_address,
-                                      remote_media->value.rtcp_port, 1) != AULA_STATUS_OK)
+                                      rtcp_port, 1) != AULA_STATUS_OK)
     return AULA_STATUS_SECURITY_ERROR;
   *out_rtcp_address = rtcp_address;
   return AULA_STATUS_OK;
@@ -114,19 +122,22 @@ static aula_sdp_direction aula_sdp_effective_local_answer_direction(
 static void aula_sdp_copy_negotiated_transport(
     aula_sdp_negotiated_media *target, const aula_sdp_stored_media *local_media,
     const aula_sdp_session *remote, const aula_sdp_stored_media *remote_media,
-    const char *rtcp_address, int remote_is_answer) {
+    const char *rtcp_address, uint16_t rtcp_port, int remote_is_answer) {
+  const char *rtp_address = aula_sdp_media_address(remote, remote_media);
   /* nosemgrep */ /* Flawfinder: ignore - length bounded */
-  (void)memcpy(target->remote_rtp_address, remote->connection_address,
+  (void)memcpy(target->remote_rtp_address, rtp_address,
                /* Flawfinder: ignore - argument NUL-terminated */
-               strlen(remote->connection_address) + 1U);
+               strlen(rtp_address) + 1U);
   /* nosemgrep */ /* Flawfinder: ignore - length bounded */
   (void)memcpy(target->remote_rtcp_address, rtcp_address, strlen(rtcp_address) + 1U);
   target->local_rtp_port = local_media->value.rtp_port;
   target->local_rtcp_port = local_media->value.rtcp_port;
   target->remote_rtp_port = remote_media->value.rtp_port;
-  target->remote_rtcp_port = remote_media->value.rtcp_port;
+  target->remote_rtcp_port = rtcp_port;
   target->local_rtcp_mux = local_media->value.rtcp_mux != 0;
-  target->remote_rtcp_mux = remote_media->value.rtcp_mux != 0;
+  /* RTCP is multiplexed only when both sides do. */
+  target->remote_rtcp_mux = target->local_rtcp_mux &&
+      remote_media->value.rtcp_mux != 0;
   target->local_direction = remote_is_answer != 0 ?
       aula_sdp_effective_local_answer_direction(remote_media->value.direction) :
       local_media->value.direction;
@@ -246,6 +257,7 @@ static aula_status aula_sdp_fill_negotiated_media(
     int remote_is_answer,
     aula_sdp_srtp_lifetimes *lifetimes) {
   const char *rtcp_address;
+  uint16_t rtcp_port;
   aula_status status;
   if (target == NULL || local_media == NULL || remote == NULL || remote_media == NULL ||
       selected_media == NULL ||
@@ -253,11 +265,18 @@ static aula_status aula_sdp_fill_negotiated_media(
       selected_media->value.codec_count > AULA_SDP_MAX_SELECTED_CODECS) {
     return AULA_STATUS_INVALID_DATA;
   }
+  rtcp_port = remote_media->value.rtcp_port;
+  if (remote_media->value.rtcp_mux && !local_media->value.rtcp_mux)
+    rtcp_port = remote_media->declared_rtcp_port != 0U ?
+        remote_media->declared_rtcp_port :
+        (uint16_t)(remote_media->value.rtp_port + 1U);
   if (aula_sdp_authorize_negotiated_targets(local, remote, remote_media,
+                                             rtcp_port,
                                              &rtcp_address) != AULA_STATUS_OK)
     return AULA_STATUS_SECURITY_ERROR;
   aula_sdp_copy_negotiated_transport(target, local_media, remote, remote_media,
-                                      rtcp_address, remote_is_answer);
+                                      rtcp_address, rtcp_port,
+                                      remote_is_answer);
   if (aula_sdp_copy_negotiated_srtp(target, local_media, remote_media,
                                      lifetimes) != AULA_STATUS_OK) {
     return AULA_STATUS_UNSUPPORTED;
@@ -294,15 +313,14 @@ static int aula_sdp_answer_directions_are_compatible(
 static void aula_sdp_log_direction_diagnostics(
     const aula_sdp_session *local_offer,
     const aula_sdp_session *remote_answer, int direct_crc_interop) {
-  (void)fprintf(stderr,
-                "aula-sipd: sdp-stage=answer-direction reason=%s "
-                "video_offer=%d video_answer=%d audio_offer=%d audio_answer=%d\n",
+  aula_log_diagnostic(AULA_LOG_WARNING,
+      "sdp-stage=answer-direction reason=%s "
+                "video_offer=%d video_answer=%d audio_offer=%d audio_answer=%d",
                 direct_crc_interop != 0 ? "direct-crc-sendonly" : "incompatible",
                 (int)local_offer->video.value.direction,
                 (int)remote_answer->video.value.direction,
                 (int)local_offer->audio.value.direction,
                 (int)remote_answer->audio.value.direction);
-  (void)fflush(stderr);
 }
 
 static aula_status aula_sdp_validate_remote_answer_internal(
@@ -360,13 +378,6 @@ static aula_status aula_sdp_validate_remote_answer_internal(
   return AULA_STATUS_OK;
 }
 
-aula_status aula_sdp_validate_remote_answer(
-    const aula_sdp_session *local_offer, const aula_sdp_session *remote_answer,
-    aula_sdp_negotiated_session **out_negotiated) {
-  return aula_sdp_validate_remote_answer_internal(
-      local_offer, remote_answer, 0, out_negotiated);
-}
-
 static aula_status aula_sdp_negotiate_remote_answer_internal(
     const aula_sdp_session *local_offer, aula_bytes remote_answer,
     int allow_direct_crc_sendonly,
@@ -412,6 +423,15 @@ aula_status aula_sdp_negotiate_remote_answer_direct_crc(
       local_offer, remote_answer, 1, out_negotiated);
 }
 
+int aula_sdp_negotiated_answers_remote_offer(
+    const aula_sdp_negotiated_session *session) {
+  return session != NULL && session->answers_remote_offer != 0;
+}
+
+int aula_sdp_negotiated_video_is_off(const aula_sdp_negotiated_session *session) {
+  return session != NULL && session->video_off != 0;
+}
+
 static aula_status aula_sdp_answer_remote_offer_with_srtp(
     const aula_sdp_session *remote_offer, const aula_sdp_answer_policy *policy,
     const aula_sdp_srtp_policy *video_srtp, const aula_sdp_srtp_policy *audio_srtp,
@@ -434,12 +454,18 @@ static aula_status aula_sdp_answer_remote_offer_with_srtp(
     aula_sdp_session_destroy(answer);
     return AULA_STATUS_INTERNAL_ERROR;
   }
-  status = aula_sdp_fill_negotiated_media(&negotiated->video,
-                                            &negotiated->receive_video,
-                                            answer, &answer->video,
-                                            remote_offer, &remote_offer->video,
-                                            &answer->video, 0,
-                                            &negotiated->video_srtp_lifetimes);
+  if (remote_offer->video_off) {
+    negotiated->video_off = 1;
+    negotiated->video.local_direction = AULA_SDP_INACTIVE;
+    negotiated->video.remote_direction = AULA_SDP_INACTIVE;
+  } else {
+    status = aula_sdp_fill_negotiated_media(&negotiated->video,
+                                              &negotiated->receive_video,
+                                              answer, &answer->video,
+                                              remote_offer, &remote_offer->video,
+                                              &answer->video, 0,
+                                              &negotiated->video_srtp_lifetimes);
+  }
   if (status == AULA_STATUS_OK) {
     status = aula_sdp_fill_negotiated_media(&negotiated->audio,
                                               &negotiated->receive_audio,
@@ -453,6 +479,7 @@ static aula_status aula_sdp_answer_remote_offer_with_srtp(
     aula_sdp_negotiated_session_destroy(negotiated);
     return status;
   }
+  negotiated->answers_remote_offer = 1;
   *out_answer = answer;
   *out_negotiated = negotiated;
   return AULA_STATUS_OK;

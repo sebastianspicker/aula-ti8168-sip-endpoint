@@ -1,6 +1,5 @@
 #include "endpoint_internal.h"
 
-#include <stdio.h>
 #include <string.h>
 
 const char *endpoint_call_state_name(aula_call_state state) {
@@ -32,9 +31,9 @@ void endpoint_report_media_totals(aula_media_session *session) {
   if (session == NULL || aula_media_session_get_status(session, &status) !=
       AULA_STATUS_OK || status.state != AULA_MEDIA_SESSION_COMMITTED) return;
   /* Fixed labels and counters only: no media, peer identity or key material. */
-  (void)fprintf(stderr,
-      "aula-sipd: media-summary video_sent=%llu audio_sent=%llu "
-      "accepted=%llu rejected=%llu keyframes=%llu\n",
+  aula_log_diagnostic(AULA_LOG_NOTICE,
+      "media-summary video_sent=%llu audio_sent=%llu "
+      "accepted=%llu rejected=%llu keyframes=%llu",
       (unsigned long long)status.video_packets_sent,
       (unsigned long long)status.audio_packets_sent,
       (unsigned long long)status.receive.accepted_packets,

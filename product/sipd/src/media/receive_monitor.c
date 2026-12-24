@@ -1,9 +1,9 @@
 #define _POSIX_C_SOURCE 200809L
 #include "receive_monitor.h"
 #include "receive_monitor_worker.h"
+#include "aula_sipd/log.h"
 
 #include <stdlib.h>
-#include <stdio.h>
 #include <string.h>
 #include <unistd.h>
 
@@ -40,7 +40,7 @@ static aula_status reserve_monitor(aula_media_renderer *renderer, uint32_t requi
   if (status == AULA_STATUS_OK)
     status = aula_monitor_worker_start(&monitor->audio, monitor->path, 0);
   if (status != AULA_STATUS_OK) {
-    (void)fprintf(stderr, "receive monitor unavailable: status=%d\n", (int)status);
+    aula_log_diagnostic(AULA_LOG_WARNING, "media-stage=receive-monitor code=%d", (int)status);
     release_monitor(renderer);
     return status;
   }

@@ -36,6 +36,22 @@ verify_installed_release() {
         --manifest-sha256 "$trust_digest" >/dev/null || die 'installed release verification failed'
 }
 
+# Rewrites the journal without one row.
+remove_journal_row() {
+    temporary=$(mktemp "$BASE/.live-owned-files.XXXXXX") || die 'cannot create journal temporary'
+    while IFS= read -r entry; do [ "$entry" = "$1" ] || printf '%s\n' "$entry" >> "$temporary"; done < "$JOURNAL"
+    chown 0:0 "$temporary"; chmod 0600 "$temporary"
+    mv "$temporary" "$JOURNAL" || die 'cannot atomically update the ownership journal'
+    durability_barrier
+}
+# Follows a recorded disable-v1:prepared, so a stop at any point can be finished.
+finish_disabling_autostart() {
+    rm -f "$AUTOSTART_ENABLED"
+    durability_barrier
+    [ "$(grep -Fxc "file:$AUTOSTART_ENABLED" "$JOURNAL" || true)" = 0 ] || remove_journal_row "file:$AUTOSTART_ENABLED"
+    clear_transaction "$AUTOSTART_TX"
+}
+
 write_autostart_tx() {
     temporary=$(mktemp "$BASE/.autostart-transaction.XXXXXX") || die 'cannot create autostart transaction temporary'
     printf '%s\n' "$1" > "$temporary"; chown 0:0 "$temporary"; chmod 0600 "$temporary"
@@ -56,6 +72,11 @@ read_rollback_values() {
 
 reconcile_pending_autostart() {
     # shellcheck disable=SC2154 # phase is assigned by the sourcing caller (start.sh) before this is called
+    if [ "$phase" = disable-v1:prepared ]; then
+        [ ! -e "$AUTOSTART_ENABLED" ] && [ ! -L "$AUTOSTART_ENABLED" ] || "$1"
+        finish_disabling_autostart
+        return
+    fi
     case $phase in enable-v1:prepared|enable-v1:applied) ;; *) die 'autostart transaction is unsafe' ;; esac
     if [ -e "$AUTOSTART_ENABLED" ] || [ -L "$AUTOSTART_ENABLED" ]; then
         "$1"

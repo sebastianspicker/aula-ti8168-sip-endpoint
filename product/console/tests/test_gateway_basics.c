@@ -31,20 +31,6 @@ static void test_parse_content_length(void) {
   GATEWAY_CHECK(!aula_gateway_parse_content_length("1", 1024U, NULL));
 }
 
-static void test_redact(void) {
-  char output[32];
-  aula_gateway_redact(output, sizeof(output), "call failed");
-  GATEWAY_CHECK(strcmp(output, "call failed") == 0);
-  aula_gateway_redact(output, sizeof(output), "bad PassWord given");
-  GATEWAY_CHECK(strcmp(output, "[redacted]") == 0);
-  aula_gateway_redact(output, sizeof(output), "uri sip:room@example");
-  GATEWAY_CHECK(strcmp(output, "[redacted]") == 0);
-  aula_gateway_redact(output, 6U, "truncated text");
-  GATEWAY_CHECK(strcmp(output, "trunc") == 0);
-  aula_gateway_redact(output, sizeof(output), NULL);
-  GATEWAY_CHECK(output[0] == '\0');
-}
-
 static void test_oversized_idempotent_reply_is_not_truncated(void) {
   static aula_gateway gateway;
   static aula_gateway_response response;
@@ -114,7 +100,6 @@ static void test_reused_event_id_after_daemon_restart_is_recorded(void) {
 
 int main(void) {
   test_parse_content_length();
-  test_redact();
   test_clock_is_monotonic_and_nonzero();
   test_oversized_idempotent_reply_is_not_truncated();
   test_unauthenticated_requests_are_refused();

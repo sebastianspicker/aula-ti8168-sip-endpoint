@@ -116,19 +116,7 @@ static int passthrough_status_path(const char *path) {
   return strcmp(path, "/zoom/api/v1/status") == 0 || strcmp(path, "/zoom/api/v1/calls/active") == 0;
 }
 
-static json_t *collection_status_data(const char *path) {
-  static const struct { const char *path, *name; } collection[] = {
-      {"/zoom/api/v1/calls", "recents"}, {"/zoom/api/v1/directory", "entries"}};
-  size_t index;
-  for (index = 0U; index < sizeof(collection) / sizeof(collection[0]); ++index)
-    if (strcmp(path, collection[index].path) == 0) return json_pack("{s:[]}", collection[index].name);
-  return NULL;
-}
-
-static json_t *route_status_data(const aula_gateway *gateway, const char *path, json_t *status) {
-  json_t *data = collection_status_data(path);
-  if (data != NULL) return data;
-  if (strcmp(path, "/zoom/api/v1/media/preview") == 0) return gateway_preview_status_data(gateway);
+static json_t *route_status_data(const char *path, json_t *status) {
   if (strcmp(path, "/zoom/api/v1/media") == 0) return gateway_media_status_data(status);
   if (strcmp(path, "/zoom/api/v1/diagnostics") == 0) {
     json_t *last = json_object_get(status, "last_error");
@@ -140,8 +128,7 @@ static json_t *route_status_data(const aula_gateway *gateway, const char *path, 
   return NULL;
 }
 
-int gateway_shape_status_route(const aula_gateway *gateway, const char *path,
-                               const char *input, char *output, size_t capacity) {
+int gateway_shape_status_route(const char *path, const char *input, char *output, size_t capacity) {
   json_error_t error;
   json_t *status, *data;
   int valid;
@@ -158,7 +145,7 @@ int gateway_shape_status_route(const aula_gateway *gateway, const char *path,
     if (status != NULL) json_decref(status);
     return 0;
   }
-  data = route_status_data(gateway, path, status);
+  data = route_status_data(path, status);
   json_decref(status);
   if (data == NULL) return 0;
   valid = gateway_serialize_json(data, output, capacity);

@@ -64,6 +64,10 @@ aula_status aula_h264_packetize_fu_a(aula_h264_packetizer *packetizer,
                                        const aula_h264_nal *nal,
                                        aula_h264_packet_callback callback,
                                        void *callback_context);
+/* After a loss, whether this RTP payload can be the start of a picture: anything
+ * but a later fragment or a slice whose first_mb_in_slice is not zero, which the
+ * leading bit of the slice header tells. */
+int aula_h264_payload_begins_picture(aula_bytes payload);
 aula_status aula_h264_depacketizer_create(uint32_t maximum_access_unit_bytes,
                                             aula_h264_depacketizer **out_depacketizer);
 aula_status aula_h264_depacketizer_push(aula_h264_depacketizer *depacketizer,

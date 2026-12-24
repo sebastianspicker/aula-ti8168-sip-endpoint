@@ -275,10 +275,12 @@ class SyntheticDaemon:
             if op == Opcode.SUBSCRIBE:
                 return {"revision": self.event_revision, "events": [
                     {"id": f"call-state-{self.event_revision}", "type": "call_state", "message": self.call_state}]}
+            sip = "ready" if self.call_state == "established" else "not_ready"
+            media = "not_ready" if self.call_state in {"establishing_media", "established"} else "unavailable"
             return {"state": "not_ready", "checks": {
                 name: {"state": state} for name, state in (
-                    ("configuration", "ready"), ("sip_control", "not_ready"),
-                    ("media_readiness", "unavailable"), ("tls_profile_policy", "ready"),
+                    ("configuration", "ready"), ("sip_control", sip),
+                    ("media_readiness", media), ("tls_profile_policy", "ready"),
                     ("renderer_truth", "unavailable"))}}
         if op == Opcode.METRICS:
             if not _empty(payload):
@@ -332,7 +334,7 @@ class SyntheticDaemon:
             raise _CommandError()
         candidate = {"revision": self.settings["revision"] + 1,
                      "profile": value["profile"], "media": value["media"],
-                     "tls": self.settings["tls"] if value["profile"] == "private_lab" else "required"}
+                     "tls": "not_required" if value["profile"] == "private_lab" else "required"}
         try:
             self._store.save(candidate)
         except (OSError, PersistenceError) as exc:

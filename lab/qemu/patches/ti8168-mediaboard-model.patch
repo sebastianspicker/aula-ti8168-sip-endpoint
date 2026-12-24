@@ -447,7 +447,7 @@ index 0000000..bd8c337
 +type_init(ti8168_bootstrap_register_types)
 diff --git a/hw/arm/ti8168_emac.c b/hw/arm/ti8168_emac.c
 new file mode 100644
-index 0000000..95af6e3
+index 0000000..cfb73bd
 --- /dev/null
 +++ b/hw/arm/ti8168_emac.c
 @@ -0,0 +1,690 @@
@@ -612,7 +612,7 @@ index 0000000..95af6e3
 +                 !!(s->rx_int_enable & s->rx_mask & s->rx_raw & BIT(0)));
 +    qemu_set_irq(s->tx_irq,
 +                 !!(s->tx_int_enable & s->tx_mask & s->tx_raw & BIT(0)));
-+    qemu_set_irq(s->misc_irq, !!s->dma_raw);
++    qemu_set_irq(s->misc_irq, !!(s->dma_raw & s->dma_mask));
 +}
 +
 +static int ti8168_emac_phy_index(TI8168EMACState *s, unsigned phy)
@@ -1444,10 +1444,10 @@ index 0000000..fc60ea9
 +};
 diff --git a/hw/arm/ti8168_gpmc.c b/hw/arm/ti8168_gpmc.c
 new file mode 100644
-index 0000000..effbd7e
+index 0000000..c89175e
 --- /dev/null
 +++ b/hw/arm/ti8168_gpmc.c
-@@ -0,0 +1,289 @@
+@@ -0,0 +1,282 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* TI8168 GPMC compatibility device. */
 +
@@ -1730,19 +1730,12 @@ index 0000000..effbd7e
 +}
 +
 +type_init(ti8168_gpmc_register_types)
-+
-+/*
-+ * The synthetic probe clears the CC+0x4000..0x7fff PaRAM array
-+ * byte-by-byte, then stores its region configuration at CC+0x280 and +0x284.
-+ * This object retains only that bootstrap storage contract.  It deliberately
-+ * has no channel, event, transfer-controller, or interrupt behaviour.
-+ */
 diff --git a/hw/arm/ti8168_intc.c b/hw/arm/ti8168_intc.c
 new file mode 100644
-index 0000000..5595d79
+index 0000000..708677d
 --- /dev/null
 +++ b/hw/arm/ti8168_intc.c
-@@ -0,0 +1,330 @@
+@@ -0,0 +1,328 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* TI8168 INTCPS compatibility device. */
 +
@@ -2071,8 +2064,6 @@ index 0000000..5595d79
 +}
 +
 +type_init(ti8168_intc_register_types)
-+
-+/* Minimal OMAP dual-mode timer with overflow and auto-reload. */
 diff --git a/hw/arm/ti8168_internal.h b/hw/arm/ti8168_internal.h
 new file mode 100644
 index 0000000..864dd96
@@ -2677,10 +2668,10 @@ index 0000000..3f9690a
 +type_init(ti8168_mediaboard_register_types)
 diff --git a/hw/arm/ti8168_mediaboard.h b/hw/arm/ti8168_mediaboard.h
 new file mode 100644
-index 0000000..6fd0815
+index 0000000..75495da
 --- /dev/null
 +++ b/hw/arm/ti8168_mediaboard.h
-@@ -0,0 +1,61 @@
+@@ -0,0 +1,59 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Internal interfaces between the synthetic TI8168 machine and its devices. */
 +#ifndef HW_ARM_TI8168_MEDIABOARD_H
@@ -2705,8 +2696,6 @@ index 0000000..6fd0815
 +
 +enum TI8168ProbeRole {
 +    PROBE_CONTROL,
-+    PROBE_PRCM,
-+    PROBE_GPMC,
 +    PROBE_UART,
 +    PROBE_ELM,
 +};
@@ -2744,14 +2733,15 @@ index 0000000..6fd0815
 +#endif
 diff --git a/hw/arm/ti8168_nand.c b/hw/arm/ti8168_nand.c
 new file mode 100644
-index 0000000..d5937d6
+index 0000000..ccef8ed
 --- /dev/null
 +++ b/hw/arm/ti8168_nand.c
-@@ -0,0 +1,539 @@
+@@ -0,0 +1,560 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* Synthetic NAND transport with explicit backing geometry. */
 +
 +#include "qemu/osdep.h"
++#include "system/reset.h"
 +#include "ti8168_internal.h"
 +
 +OBJECT_DECLARE_SIMPLE_TYPE(TI8168SyntheticNANDState, TI8168_SYNTHETIC_NAND)
@@ -2764,13 +2754,6 @@ index 0000000..d5937d6
 +    TI8168_SYNTHETIC_NAND_PAGES_PER_BLOCK = 0x40,
 +    TI8168_SYNTHETIC_NAND_PARAMETER_PAGE_SIZE = 256,
 +    TI8168_SYNTHETIC_NAND_ID = 0x00a5f0e1,
-+    TI8168_GPMC_NAND_COMMAND = 0x7c,
-+    TI8168_GPMC_NAND_ADDRESS = 0x80,
-+    TI8168_GPMC_NAND_DATA = 0x84,
-+    TI8168_GPMC_CS0_CONFIG1 = 0x60,
-+    TI8168_GPMC_CS0_CONFIG7 = 0x78,
-+    TI8168_GPMC_CSVALID = BIT(6),
-+    TI8168_GPMC_APERTURE_SIZE = 16 * MiB,
 +};
 +
 +typedef enum TI8168SyntheticNandMode {
@@ -2935,6 +2918,9 @@ index 0000000..d5937d6
 +    TI8168NandCowPage *page = ti8168_synthetic_nand_cow_page(
 +        s, row, false, false);
 +
++    if (column >= TI8168_SYNTHETIC_NAND_PAGE_DATA_SIZE) {
++        return 0xff;
++    }
 +    if (page) {
 +        return page->data[column];
 +    }
@@ -2982,6 +2968,14 @@ index 0000000..d5937d6
 +    ti8168_synthetic_nand_set_read_window(s, column);
 +}
 +
++/* A write moves the row, so the window of an earlier read no longer applies. */
++static void ti8168_synthetic_nand_drop_read_window(TI8168SyntheticNANDState *s)
++{
++    s->data_offset = 0;
++    s->main_data_limit = 0;
++    s->data_limit = 0;
++}
++
 +static void ti8168_synthetic_nand_program(TI8168SyntheticNANDState *s)
 +{
 +    TI8168NandCowPage *page;
@@ -2989,6 +2983,7 @@ index 0000000..d5937d6
 +    uint32_t column;
 +    unsigned i;
 +
++    ti8168_synthetic_nand_drop_read_window(s);
 +    if (s->address_count < 5 || s->program_error) {
 +        ti8168_synthetic_nand_fail(s, "program");
 +        return;
@@ -3018,6 +3013,7 @@ index 0000000..d5937d6
 +    uint32_t first_row;
 +    unsigned page;
 +
++    ti8168_synthetic_nand_drop_read_window(s);
 +    if (s->address_count < 3) {
 +        ti8168_synthetic_nand_fail(s, "erase");
 +        return;
@@ -3103,6 +3099,9 @@ index 0000000..d5937d6
 +        }
 +        return true;
 +    case 0x10: /* PROGRAM confirm */
++        if (s->mode != TI8168_NAND_PROGRAM) {
++            return false;
++        }
 +        if (s->cow) {
 +            ti8168_synthetic_nand_program(s);
 +        } else {
@@ -3118,6 +3117,9 @@ index 0000000..d5937d6
 +        }
 +        return true;
 +    case 0xd0: /* ERASE confirm */
++        if (s->mode != TI8168_NAND_ERASE) {
++            return false;
++        }
 +        if (s->cow) {
 +            ti8168_synthetic_nand_erase(s);
 +        } else {
@@ -3145,7 +3147,13 @@ index 0000000..d5937d6
 +    }
 +    if (!ti8168_synthetic_nand_read_command(s, command) &&
 +        !ti8168_synthetic_nand_write_command(s, command)) {
-+        s->mode = TI8168_NAND_IDLE;
++        if (s->mode == TI8168_NAND_PROGRAM) {
++            /* Stay in the sequence so that its confirm fails too. */
++            s->program_error = true;
++            ti8168_synthetic_nand_fail(s, "command inside a program");
++        } else {
++            s->mode = TI8168_NAND_IDLE;
++        }
 +    }
 +}
 +
@@ -3258,6 +3266,8 @@ index 0000000..d5937d6
 +    qdev_prop_set_bit(dev, "read-only", read_only);
 +    qdev_prop_set_bit(dev, "cow", cow);
 +    qdev_realize_and_unref(dev, NULL, &error_fatal);
++    /* Without a bus, a system reset does not reach the device by itself. */
++    qemu_register_resettable(OBJECT(dev));
 +    return dev;
 +}
 +
@@ -3289,7 +3299,7 @@ index 0000000..d5937d6
 +type_init(ti8168_synthetic_nand_register_types)
 diff --git a/hw/arm/ti8168_nand_device.inc b/hw/arm/ti8168_nand_device.inc
 new file mode 100644
-index 0000000..727cfff
+index 0000000..9988165
 --- /dev/null
 +++ b/hw/arm/ti8168_nand_device.inc
 @@ -0,0 +1,199 @@
@@ -3310,7 +3320,7 @@ index 0000000..727cfff
 +    s->parameter_page[96] = 0x00;
 +    s->parameter_page[97] = 0x10; /* 4096 blocks per LUN: one 512 MiB chip. */
 +    s->parameter_page[100] = 0x01;
-+    s->parameter_page[101] = 0x32; /* 2 column, 3 row address cycles. */
++    s->parameter_page[101] = 0x23; /* 2 column, 3 row address cycles. */
 +
 +    for (i = 0; i < sizeof(s->parameter_page) - sizeof(crc); i++) {
 +        unsigned bit;
@@ -3702,10 +3712,10 @@ index 0000000..110b7b5
 +type_init(ti8168_prcm_register_types)
 diff --git a/hw/arm/ti8168_probe_regs.c b/hw/arm/ti8168_probe_regs.c
 new file mode 100644
-index 0000000..bd3e086
+index 0000000..15e9205
 --- /dev/null
 +++ b/hw/arm/ti8168_probe_regs.c
-@@ -0,0 +1,349 @@
+@@ -0,0 +1,329 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* TI8168 bounded probe-register compatibility device. */
 +
@@ -3778,17 +3788,6 @@ index 0000000..bd3e086
 +    return true;
 +}
 +
-+static bool ti8168_probe_gpmc_read(TI8168ProbeRegsState *s, hwaddr offset,
-+                                   uint64_t *value)
-+{
-+    switch (offset) {
-+    case 0x00: *value = 0x50; return true;
-+    case 0x10: *value = s->config; return true;
-+    case 0x14: *value = 1; return true;
-+    default: return false;
-+    }
-+}
-+
 +static bool ti8168_probe_elm_read(TI8168ProbeRegsState *s, hwaddr offset,
 +                                  uint64_t *value)
 +{
@@ -3822,9 +3821,6 @@ index 0000000..bd3e086
 +    case PROBE_CONTROL:
 +        handled = ti8168_probe_control_read(s, offset, size, &value);
 +        break;
-+    case PROBE_GPMC:
-+        handled = ti8168_probe_gpmc_read(s, offset, &value);
-+        break;
 +    case PROBE_ELM:
 +        handled = ti8168_probe_elm_read(s, offset, &value);
 +        break;
@@ -3835,8 +3831,6 @@ index 0000000..bd3e086
 +         * early OMAP driver complete its reset and mode-selection probes.
 +         */
 +        handled = ti8168_probe_uart_read(s, offset, &value);
-+        break;
-+    case PROBE_PRCM:
 +        break;
 +    }
 +    if (handled) {
@@ -3850,10 +3844,6 @@ index 0000000..bd3e086
 +                               unsigned size)
 +{
 +    TI8168ProbeRegsState *s = opaque;
-+    if (s->role == PROBE_GPMC && offset == 0x10) {
-+        s->config = value & 0x1;
-+        return;
-+    }
 +    if (s->role == PROBE_ELM && offset == 0x10) {
 +        s->config = value;
 +        return;
@@ -4057,10 +4047,10 @@ index 0000000..bd3e086
 +type_init(ti8168_probe_register_types)
 diff --git a/hw/arm/ti8168_timer.c b/hw/arm/ti8168_timer.c
 new file mode 100644
-index 0000000..02dd3e8
+index 0000000..1b99310
 --- /dev/null
 +++ b/hw/arm/ti8168_timer.c
-@@ -0,0 +1,412 @@
+@@ -0,0 +1,426 @@
 +/* SPDX-License-Identifier: GPL-2.0-or-later */
 +/* TI8168 dual-mode timer, register contract from SPRUGX8C chapter 21. */
 +
@@ -4205,23 +4195,37 @@ index 0000000..02dd3e8
 +static void ti8168_timer_expire(void *opaque)
 +{
 +    TI8168TimerState *s = opaque;
++    unsigned divisor = ti8168_timer_divisor(s);
 +    uint32_t fraction;
++    uint64_t clocks = ti8168_timer_progress(s, &fraction);
++    /* Input clocks since the overflow edge: the callback runs after it. */
++    uint64_t late = clocks - ((1ULL << 32) - s->tcrr) * divisor;
 +
 +    /* Retain the continuous input-clock phase at integer-ns delivery time. */
-+    ti8168_timer_progress(s, &fraction);
 +    s->input_fraction = fraction;
 +    s->prescale_progress = 0;
 +    s->tisr |= 2;
++    s->started_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 +    if (s->tclr & 2) {
-+        s->tcrr = s->tldr;
++        uint64_t period = ((1ULL << 32) - s->tldr) * divisor;
++        /* Counts of the running periods that the delay has already passed. */
++        uint64_t passed = MIN(late, period - 1) / divisor;
++
++        /* Keep the period: whole ones that were missed raise one event. */
++        late %= period;
++        s->tcrr = s->tldr + late / divisor;
++        s->prescale_progress = late % divisor;
++        if ((s->tclr & BIT(6)) && s->tmar >= s->tldr &&
++            s->tmar - s->tldr <= passed) {
++            s->tisr |= 1;
++        }
 +    } else {
 +        /* One-shot overflow freezes at zero and clears ST (21.2.1.1). */
 +        s->tcrr = 0;
 +        s->tclr &= ~1U;
 +        s->input_fraction = 0;
++        ti8168_timer_check_match(s);
 +    }
-+    s->started_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-+    ti8168_timer_check_match(s);
 +    ti8168_timer_update_irq(s);
 +    ti8168_timer_schedule(s);
 +}
@@ -4852,10 +4856,10 @@ index 0000000..173ae8b
 +
 +type_init(wd_register_types)
 diff --git a/hw/char/serial-mm.c b/hw/char/serial-mm.c
-index 0e0be26..2514645 100644
+index 0e0be26..3e7e2ed 100644
 --- a/hw/char/serial-mm.c
 +++ b/hw/char/serial-mm.c
-@@ -30,18 +30,102 @@
+@@ -30,18 +30,117 @@
  #include "qapi/error.h"
  #include "hw/core/qdev-properties.h"
 
@@ -4933,6 +4937,21 @@ index 0e0be26..2514645 100644
 +    return false;
 +}
 +
++/* The wrapped 16550 resets itself; these registers live only here. */
++static void serial_mm_omap_reset(DeviceState *dev)
++{
++    SerialMM *smm = SERIAL_MM(dev);
++
++    smm->omap_efr = 0;
++    smm->omap_xon1 = 0;
++    smm->omap_xon2 = 0;
++    smm->omap_xoff1 = 0;
++    smm->omap_xoff2 = 0;
++    smm->omap_mcr_extra = 0;
++    smm->omap_tcr = 0;
++    smm->omap_tlr = 0;
++}
++
  static uint64_t serial_mm_read(void *opaque, hwaddr addr, unsigned size)
  {
      SerialMM *s = SERIAL_MM(opaque);
@@ -4960,7 +4979,7 @@ index 0e0be26..2514645 100644
  }
 
  static const MemoryRegionOps serial_mm_ops[] = {
-@@ -116,6 +200,11 @@ SerialMM *serial_mm_init(MemoryRegion *address_space,
+@@ -116,6 +215,11 @@ SerialMM *serial_mm_init(MemoryRegion *address_space,
      return smm;
  }
 
@@ -4972,6 +4991,14 @@ index 0e0be26..2514645 100644
  static void serial_mm_instance_init(Object *o)
  {
      SerialMM *smm = SERIAL_MM(o);
+@@ -140,6 +244,7 @@ static void serial_mm_class_init(ObjectClass *oc, const void *data)
+
+     device_class_set_props(dc, serial_mm_properties);
+     dc->realize = serial_mm_realize;
++    device_class_set_legacy_reset(dc, serial_mm_omap_reset);
+     dc->vmsd = &vmstate_serial_mm;
+ }
+
 diff --git a/hw/gpio/meson.build b/hw/gpio/meson.build
 index 6a67ee9..d5a46ad 100644
 --- a/hw/gpio/meson.build

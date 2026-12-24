@@ -14,3 +14,8 @@ The private root-SSH ownership-marker bytes in the offline reboot check are
 retained for migration compatibility. See the
 [physical private-lab workflow](../../docs/operator/physical-private-lab.md)
 and [Aula upgrade guide](../../docs/operator/upgrade-to-aula.md).
+
+A phase that changes the device and ends as interrupted or failed blocks the
+next changing phase. After reconciling the target state, acknowledge it with
+`LIVE_RECOVERY_CONFIRM=RECONCILED`. Read-only phases and `remove` are not
+blocked.

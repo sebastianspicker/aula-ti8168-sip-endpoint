@@ -5,9 +5,9 @@
 #include <stdio.h>
 #include <string.h>
 
-static void endpoint_secure_zero(void *memory, size_t length) {
+void endpoint_secure_zero(void *memory, size_t length) {
   volatile unsigned char *cursor = (volatile unsigned char *)memory;
-  while (length > 0U) { *cursor = 0U; ++cursor; --length; }
+  while (length-- > 0U) *cursor++ = 0U;
 }
 
 aula_status aula_endpoint_send_dtmf(aula_endpoint *endpoint, uint8_t digit,
@@ -448,35 +448,32 @@ aula_status endpoint_create_control(aula_endpoint *endpoint) {
   return aula_control_server_create(&config, &endpoint->control);
 }
 
-static aula_status endpoint_request_hangup(aula_endpoint *endpoint,
-                                            aula_call_state state,
-                                            aula_control_command command) {
-  if (endpoint_state_is_inviting(state)) {
-    return endpoint->dialog == NULL ? AULA_STATUS_STATE_ERROR :
-        aula_sip_adapter_send_cancel(endpoint->dialog);
-  }
-  if (endpoint_state_has_media(state)) {
-    return endpoint->dialog == NULL ? AULA_STATUS_STATE_ERROR :
-        aula_sip_adapter_send_bye(endpoint->dialog);
-  }
-  if (state == AULA_CALL_BACKING_OFF && command == AULA_CONTROL_HANGUP) {
-    return AULA_STATUS_OK;
-  }
-  if (state == AULA_CALL_TERMINAL_FAILURE && command == AULA_CONTROL_HANGUP) {
-    return AULA_STATUS_OK;
-  }
-  if (endpoint_state_is_quiescent(state)) {
-    if (command == AULA_CONTROL_SHUTDOWN) {
-      endpoint_finish_shutdown(endpoint);
-      endpoint_refresh_status(endpoint);
-      return AULA_STATUS_END;
-    }
+/* Tells the peer and stops our media. The call ends here in any case, also
+ * when the peer can no longer be told. */
+static aula_status endpoint_hang_up(aula_endpoint *endpoint) {
+  aula_call_state state = aula_call_get_state(endpoint->call);
+  aula_status sent = AULA_STATUS_OK;
+  aula_status status;
+  if (state == AULA_CALL_IDLE || state == AULA_CALL_RESOLVING)
     return AULA_STATUS_STATE_ERROR;
-  }
-  if (endpoint_state_is_stopped(state) || state == AULA_CALL_TERMINATING) {
-    return AULA_STATUS_OK;
-  }
-  return AULA_STATUS_STATE_ERROR;
+  if (endpoint_state_is_stopped(state) || state == AULA_CALL_TERMINATING ||
+      state == AULA_CALL_TERMINAL_FAILURE) return AULA_STATUS_OK;
+  if (endpoint_state_is_inviting(state))
+    sent = aula_sip_adapter_send_cancel(endpoint->dialog);
+  else if (endpoint_state_has_media(state))
+    sent = aula_sip_adapter_send_bye(endpoint->dialog);
+  endpoint->invite_deadline_ns = 0U;
+  endpoint->retry_deadline_ns = 0U;
+  status = aula_call_apply_event(endpoint->call, AULA_CALL_EVENT_LOCAL_HANGUP, NULL);
+  if (status != AULA_STATUS_OK) return status;
+  if (sent != AULA_STATUS_OK) endpoint->last_endpoint_error = sent;
+  if (sent != AULA_STATUS_OK || endpoint->dialog == NULL ||
+      aula_call_get_state(endpoint->call) != AULA_CALL_TERMINATING)
+    return endpoint_finish_call(endpoint, AULA_CALL_EVENT_TERMINATION_COMPLETE);
+  endpoint_release_pending_media(endpoint);
+  endpoint_release_media(endpoint);
+  endpoint_await_close(endpoint);
+  return AULA_STATUS_OK;
 }
 
 static aula_status endpoint_schedule_shutdown(aula_endpoint *endpoint,
@@ -510,24 +507,14 @@ aula_status aula_endpoint_command(aula_endpoint *endpoint,
     return AULA_STATUS_INVALID_ARGUMENT;
   }
   state = aula_call_get_state(endpoint->call);
-  status = endpoint_request_hangup(endpoint, state, command);
-  if (status == AULA_STATUS_END) return AULA_STATUS_OK;
-  if (status == AULA_STATUS_OK && !endpoint_state_is_stopped(state)) {
-    endpoint->invite_deadline_ns = 0U;
-    status = aula_call_apply_event(endpoint->call,
-                                    AULA_CALL_EVENT_LOCAL_HANGUP, NULL);
-  }
-  if (status == AULA_STATUS_OK && state == AULA_CALL_BACKING_OFF) {
-    endpoint->retry_deadline_ns = 0U;
-    aula_sip_adapter_clear_outbound_target(endpoint->adapter);
-  }
-  if (status == AULA_STATUS_OK &&
-      (endpoint_state_is_inviting(state) || endpoint_state_has_media(state))) {
-    endpoint_release_media(endpoint);
-    endpoint_clear_dtmf_schedule(endpoint);
-  }
-  if (status == AULA_STATUS_OK && command == AULA_CONTROL_SHUTDOWN) {
-    status = endpoint_schedule_shutdown(endpoint, state);
+  if (command == AULA_CONTROL_SHUTDOWN && endpoint_state_is_quiescent(state)) {
+    endpoint_finish_shutdown(endpoint);
+    status = AULA_STATUS_OK;
+  } else {
+    status = endpoint_hang_up(endpoint);
+    if (status == AULA_STATUS_OK && command == AULA_CONTROL_SHUTDOWN)
+      status = endpoint_schedule_shutdown(endpoint,
+                                          aula_call_get_state(endpoint->call));
   }
   endpoint_refresh_status(endpoint);
   return status;

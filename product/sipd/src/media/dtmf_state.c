@@ -12,6 +12,7 @@ struct aula_dtmf_sender_state {
   uint16_t sequence_number;
   uint32_t timestamp;
   uint8_t end_packets;
+  uint32_t event_packets;
   int active_set;
 };
 
@@ -36,7 +37,9 @@ static aula_status aula_dtmf_state_write(aula_dtmf_sender_state *sender,
   if (output == NULL || output->data == NULL) return AULA_STATUS_INVALID_ARGUMENT;
   if (output->capacity < 16U) return AULA_STATUS_LIMIT_EXCEEDED;
   output->data[0] = 0x80U;
-  output->data[1] = sender->config.payload_type;
+  /* RFC 4733 2.5.1.1: the marker bit opens a new event. */
+  output->data[1] = (uint8_t)(sender->config.payload_type |
+                              (sender->event_packets == 0U ? 0x80U : 0U));
   output->data[2] = (uint8_t)(sender->sequence_number >> 8);
   output->data[3] = (uint8_t)sender->sequence_number;
   output->data[4] = (uint8_t)(sender->timestamp >> 24);
@@ -52,6 +55,7 @@ static aula_status aula_dtmf_state_write(aula_dtmf_sender_state *sender,
   output->data[14] = (uint8_t)(sender->active.duration_samples >> 8);
   output->data[15] = (uint8_t)sender->active.duration_samples;
   output->length = 16U;
+  if (sender->event_packets != UINT32_MAX) sender->event_packets++;
   sender->sequence_number = (uint16_t)(sender->sequence_number + 1U);
   return AULA_STATUS_OK;
 }
@@ -82,6 +86,7 @@ aula_status aula_dtmf_sender_begin(aula_dtmf_sender_state *sender,
   sender->active.end = 0;
   sender->timestamp = rtp_timestamp;
   sender->end_packets = 0U;
+  sender->event_packets = 0U;
   sender->active_set = 1;
   return AULA_STATUS_OK;
 }

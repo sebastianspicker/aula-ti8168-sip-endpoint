@@ -176,30 +176,8 @@ aula_status aula_sip_parse_dial_target(const char *uri,
   return AULA_STATUS_OK;
 }
 
-aula_status aula_sip_format_redacted_dial_target(
-    const aula_sip_dial_target *target, aula_mutable_bytes *output) {
-  const char *kind;
-  const char *transport;
-  int needed;
-  if (target == NULL || output == NULL || output->data == NULL ||
-      output->capacity == 0U || target->kind < AULA_SIP_DIAL_GENERIC ||
-      target->kind > AULA_SIP_DIAL_NUMERIC_COMPOUND ||
-      (target->transport != AULA_TRANSPORT_UDP &&
-       target->transport != AULA_TRANSPORT_TCP))
-    return AULA_STATUS_INVALID_ARGUMENT;
-  kind = target->kind == AULA_SIP_DIAL_NUMERIC
-             ? "numeric"
-             : (target->kind == AULA_SIP_DIAL_NUMERIC_COMPOUND
-                    ? "numeric_compound"
-                    : "generic");
-  transport = target->transport == AULA_TRANSPORT_TCP ? "tcp" : "udp";
-  needed = snprintf((char *)output->data, output->capacity,
-                    "sip_target kind=%s transport=%s identity=redacted",
-                    kind, transport);
-  if (needed < 0 || (size_t)needed >= output->capacity) {
-    output->length = 0U;
-    return AULA_STATUS_LIMIT_EXCEEDED;
-  }
-  output->length = (size_t)needed;
-  return AULA_STATUS_OK;
+int aula_sip_registrar_uri_is_valid(const char *uri) {
+  aula_sip_dial_target target;
+  return uri != NULL && strstr(uri, "http") == NULL &&
+         aula_sip_parse_dial_target(uri, &target) == AULA_STATUS_OK;
 }

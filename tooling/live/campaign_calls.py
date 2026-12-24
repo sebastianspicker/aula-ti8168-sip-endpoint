@@ -140,12 +140,28 @@ def _request_call(
     }, cookie=cookie, csrf=csrf)
 
 
+def _hang_up_after_received_media(
+    session: LiveSession, certificate: Path, cookie: str, csrf: str,
+    *, api: Callable[..., tuple[dict[str, Any], str | None]],
+) -> None:
+    """The peer only counts its own sends, so reception is read from the daemon."""
+    try:
+        status, _ = api(session, certificate, "GET", "/calls/active", {}, cookie=cookie, csrf=csrf)
+    finally:
+        api(session, certificate, "DELETE", "/calls/active", {}, cookie=cookie, csrf=csrf)
+    for kind in ("audio", "video"):
+        stream = status.get(kind)
+        packets = stream.get("packets") if isinstance(stream, dict) else None
+        if type(packets) is not int or packets <= 0:
+            raise CampaignError(f"daemon received no {kind} packets before hangup")
+
+
 def _short_call(session: LiveSession, certificate: Path, cookie: str, csrf: str) -> dict[str, Any]:
     peer = _peer_process(session, 180)
     try:
         _request_call(session, certificate, cookie, csrf)
         time.sleep(MEDIA_SETTLE_SECONDS)
-        _api(session, certificate, "DELETE", "/calls/active", {}, cookie=cookie, csrf=csrf)
+        _hang_up_after_received_media(session, certificate, cookie, csrf, api=_api)
         return _finish_peer(peer, 180.0)
     except BaseException:
         _stop_peer(peer)
@@ -164,7 +180,7 @@ def _signaling_only_call(
     except BaseException:
         _stop_peer(peer)
         raise
-    media_keys = ("outbound_video_packets", "outbound_audio_packets", "inbound_video_packets", "inbound_audio_packets")
+    media_keys = ("outbound_video_packets", "outbound_audio_packets", "peer_video_packets_sent", "peer_audio_packets_sent")
     if any(result.get(key) != 0 for key in media_keys):
         raise CampaignError("signaling-only call unexpectedly exchanged media")
     return result
@@ -185,7 +201,7 @@ def _local_hangup_media_call(
         if set(dtmf) != {"ok"} or dtmf["ok"] is not True:
             raise CampaignError("DTMF # was not accepted by the exact API response schema")
         time.sleep(DTMF_SETTLE_SECONDS)
-        api(session, certificate, "DELETE", "/calls/active", {}, cookie=cookie, csrf=csrf)
+        _hang_up_after_received_media(session, certificate, cookie, csrf, api=api)
         result = finish_peer(peer, 600.0)
         tones = result.get("dtmf_tones")
         if (
@@ -253,7 +269,7 @@ def _withheld_final_reconnect(
         request_call(session, certificate, cookie, csrf)
         wait_for_established(session, certificate, cookie, csrf, api=api)
         time.sleep(MEDIA_SETTLE_SECONDS)
-        api(session, certificate, "DELETE", "/calls/active", {}, cookie=cookie, csrf=csrf)
+        _hang_up_after_received_media(session, certificate, cookie, csrf, api=api)
         result = finish_peer(peer, 180.0)
     except BaseException:
         _stop_peer(peer)

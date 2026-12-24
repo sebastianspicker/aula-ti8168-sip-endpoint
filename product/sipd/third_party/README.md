@@ -11,6 +11,11 @@ results, and complete dynamic and static dependency closure. Builds must
 consume already-verified inputs and must not download source, packages, or
 toolchains implicitly.
 
+`manifest.json` covers the SIP stack, the target sysroot and SIPp. The complete
+list of pinned packages, including nginx, OpenSSL, FastCGI, Jansson, FAAD2,
+SpeexDSP and libsrtp, is `dependencies/dependency-lock.json` in the repository
+root.
+
 The extracted target rootfs remains immutable evidence. Reconstructed sysroots,
 pkg-config metadata, build output, source archives, and reports belong outside
 that evidence tree.
@@ -27,16 +32,15 @@ configuration does not find, download, vendor, or link PJSIP. An authorized
 reviewer must provide both `AULA_SIPD_PJSIP_INCLUDE_DIR` and
 `AULA_SIPD_PJSIP_LIBRARIES` explicitly when enabling it, plus exact
 `AULA_SIPD_PJSIP_UA_LIBRARY` and minimal `AULA_SIPD_PJMEDIA_LIBRARY`
-archives for invite/session-timer support.
-The 2026-08-27 host closure uses only low-level PJSIP and passes 13/13 CTests,
-including UDP, authenticated TLS hostname acceptance/rejection, and SHA-256
-digest proxy registration. That result does not approve distribution, real
+archives for the invite session and session timers.
+The host build passes the call and registration tests in
+`tests/pjsip/test_calls.py` over UDP, TCP and TLS. That result does not approve distribution, real
 provider credentials, SRTP, ARM, or Zoom use.
 
 The native AAC path is likewise opt-in. Enabling either FAAD2 or SpeexDSP
 requires enabling both and supplying exact include and library paths. The
 locked FAAD2 2.11.2 and SpeexDSP 1.2.1 archives match the root dependency lock
-and pass a 10/10 host suite with a persistent AAC-LC decode/downmix/resampling
+and passed a host suite with a persistent AAC-LC decode/downmix/resampling
 oracle. CMake performs no package discovery or download. ARM libraries must be
 separately cross-built and installed into the reviewed development sysroot.
 

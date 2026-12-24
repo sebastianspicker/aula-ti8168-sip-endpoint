@@ -127,12 +127,7 @@ def _verified_file_artifact(name: str, spec: Any) -> Path:
 
 
 def _verified_artifacts(receipt: Any) -> dict[str, Path]:
-    if not isinstance(receipt, dict) or set(receipt) != {
-        "schema", "artifacts", "input_manifest_sha256", "source_sha256",
-    }:
-        raise SystemExit("live-package: build receipt schema is inexact")
-    if receipt["schema"] != "aula-ti8168-sip-endpoint-live-build-receipt-v1":
-        raise SystemExit("live-package: build receipt schema is unsupported")
+    receipts.require_build_receipt(receipt, error=SystemExit, context="live-package: build receipt")
     _verify_receipt_source(receipt)
     artifacts = receipt["artifacts"]
     required = {"sipd", "gateway", "device", "nginx", "atomic_replace", "mime_types", "fastcgi_params", "ui_dist"}
@@ -183,7 +178,7 @@ def _build_payload(paths: dict[str, Path]) -> None:
         "--mime-types", str(paths["mime_types"]), "--fastcgi-params", str(paths["fastcgi_params"]),
         "--sip-config", str(ROOT / "product/sipd/config/aula-sipd.example.conf"),
         "--gateway-config", str(ROOT / "product/console/gateway/config/aula-console.example.conf"),
-        "--install-prefix", "/run/aula-state", "--output", str(OUTPUT),
+        "--output", str(OUTPUT),
     ]
     completed = subprocess.run(command, env={"PATH": "/usr/bin:/bin:/usr/sbin:/sbin", "LANG": "C", "LC_ALL": "C"}, check=False)
     if completed.returncode != 0:

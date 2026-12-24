@@ -3,6 +3,8 @@
 #include "backends/rtsp_private.h"
 #include "media/rx_playout.h"
 #include "media/rx_shim_private.h"
+#include "rtp/pacing_internal.h"
+#include "aula_sipd/dtmf.h"
 #include "aula_sipd/h264.h"
 #include "aula_sipd/rtcp.h"
 #include "aula_test.h"
@@ -166,7 +168,122 @@ static void test_playout_skip_keeps_sequence_continuous(void) {
   AULA_CHECK(discontinuity == 0);
 }
 
+/* A receiver that is always a little late must not fall behind the sender. */
+static void test_playout_keeps_real_time(void) {
+  static const uint8_t byte = 0x5aU;
+  const uint64_t interval = UINT64_C(20000000);
+  const uint64_t late = UINT64_C(500000);
+  aula_rx_playout playout;
+  uint8_t payload[16];
+  uint64_t now = 0U;
+  unsigned int sent = 0U;
+  unsigned int taken = 0U;
+  unsigned int most_waiting = 0U;
+  aula_rx_playout_init(&playout, interval, interval);
+  while (sent < 3000U) {
+    aula_rtp_packet packet = make_packet((uint16_t)sent, &byte, 1U);
+    aula_rtp_packet out;
+    int discontinuity = 0;
+    uint64_t next = aula_rx_playout_next_action_ns(&playout, now);
+    uint64_t arrival = (uint64_t)sent * interval;
+    if (next == UINT64_MAX || arrival <= next + late) {
+      now = arrival > now ? arrival : now;
+      (void)aula_rx_playout_push(&playout, &packet, now);
+      ++sent;
+    } else {
+      now = (next > now ? next : now) + late;
+      if (aula_rx_playout_take(&playout, now, &out, payload, sizeof(payload),
+                               &discontinuity) == AULA_STATUS_OK) ++taken;
+    }
+    if (playout.count > most_waiting) most_waiting = playout.count;
+  }
+  AULA_CHECK(playout.stats.dropped_packets == 0U);
+  AULA_CHECK(most_waiting <= 4U);
+  AULA_CHECK(taken + 4U >= sent);
+}
+
+/* After a stall the queue returns to its normal length without losing audio. */
+static void test_send_queue_recovers_after_a_stall(void) {
+  static const uint8_t byte = 0x5aU;
+  const uint64_t interval = UINT64_C(20000000);
+  aula_rtp_pacing_config config;
+  aula_rtp_send_queue *queue = NULL;
+  aula_rtp_send_queue_stats stats;
+  uint64_t now = UINT64_C(1000000000);
+  uint64_t next_input = now + interval;
+  uint64_t end = now + UINT64_C(5000000000);
+  uint16_t sequence = 0U;
+  (void)memset(&config, 0, sizeof(config));
+  config.packet_interval_ns = interval;
+  config.maximum_queue_packets = 10U;
+  config.maximum_queue_bytes = 15000U;
+  AULA_CHECK_STATUS(aula_rtp_send_queue_create(&config, &queue), AULA_STATUS_OK);
+  if (queue == NULL) return;
+  for (; sequence < 9U; ++sequence) {
+    aula_rtp_packet packet = make_packet(sequence, &byte, 1U);
+    AULA_CHECK_STATUS(aula_rtp_send_queue_enqueue(queue, &packet, now), AULA_STATUS_OK);
+  }
+  for (; now < end; now += UINT64_C(1000000)) {
+    aula_rtp_packet out;
+    if (now >= next_input) {
+      aula_rtp_packet packet = make_packet(sequence++, &byte, 1U);
+      (void)aula_rtp_send_queue_enqueue(queue, &packet, now);
+      next_input += interval;
+    }
+    (void)aula_rtp_send_queue_dequeue_bounded(queue, now, 2U, &out);
+  }
+  AULA_CHECK_STATUS(aula_rtp_send_queue_get_stats(queue, &stats), AULA_STATUS_OK);
+  AULA_CHECK(stats.queued_packets <= 4U);
+  AULA_CHECK(stats.dropped_packets == 0U);
+  aula_rtp_send_queue_destroy(queue);
+}
+
+static void test_sequence_restart_is_counted(void) {
+  aula_rx_source_entry entry;
+  aula_rtcp_report_metrics metrics;
+  uint16_t sequence;
+  (void)memset(&entry, 0, sizeof(entry));
+  entry.stats.rtp_clock_rate = 8000U;
+  for (sequence = 5000U; sequence < 5010U; ++sequence)
+    AULA_CHECK(aula_rx_shim_account_sequence(&entry, sequence) == 1);
+  /* One old packet is only a straggler. */
+  AULA_CHECK(aula_rx_shim_account_sequence(&entry, 100U) == 0);
+  AULA_CHECK(aula_rx_shim_account_sequence(&entry, 5010U) == 1);
+  AULA_CHECK(aula_rx_shim_account_sequence(&entry, 100U) == 0);
+  for (sequence = 101U; sequence < 111U; ++sequence)
+    AULA_CHECK(aula_rx_shim_account_sequence(&entry, sequence) == 1);
+  aula_rx_shim_report_metrics(&entry, 1U, 0U, &metrics);
+  AULA_CHECK(metrics.highest_sequence == 110U);
+  AULA_CHECK(metrics.cumulative_loss == 0);
+}
+
+static void test_tone_starts_with_a_marker(void) {
+  aula_dtmf_sender_config config;
+  aula_dtmf_sender_state *sender = NULL;
+  uint8_t wire[16];
+  aula_mutable_bytes output = {wire, sizeof(wire), 0U};
+  unsigned int tone;
+  (void)memset(&config, 0, sizeof(config));
+  config.payload_type = 101U;
+  config.ssrc = 1U;
+  config.maximum_duration_samples = 8000U;
+  config.end_packet_repetitions = 1U;
+  AULA_CHECK_STATUS(aula_dtmf_sender_create(&config, &sender), AULA_STATUS_OK);
+  for (tone = 0U; sender != NULL && tone < 2U; ++tone) {
+    AULA_CHECK_STATUS(aula_dtmf_sender_begin(sender, 5U, 160U), AULA_STATUS_OK);
+    AULA_CHECK_STATUS(aula_dtmf_sender_emit(sender, 160U, 0, &output), AULA_STATUS_OK);
+    AULA_CHECK(wire[1] == (0x80U | 101U));
+    AULA_CHECK_STATUS(aula_dtmf_sender_emit(sender, 320U, 1, &output), AULA_STATUS_OK);
+    AULA_CHECK(wire[1] == 101U);
+  }
+  aula_dtmf_sender_destroy(sender);
+}
+
 int main(void) {
+  test_playout_keeps_real_time();
+  test_send_queue_recovers_after_a_stall();
+  test_sequence_restart_is_counted();
+  test_tone_starts_with_a_marker();
   test_playout_empty_payload_and_wrap();
   test_playout_resyncs_after_sequence_jump();
   test_playout_skip_keeps_sequence_continuous();

@@ -4,12 +4,20 @@ type PollingCallbacks<T> = {
   failure: (error: unknown) => void
 }
 
-type PendingRead = { controller: AbortController; promise?: Promise<void> }
+type PendingRead = { controller: AbortController }
+
+type FollowUp = { promise: Promise<void>; resolve: () => void }
+
+function followUp(): FollowUp {
+  let resolve: () => void = () => undefined
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
 
 export class PollingLifecycle<T> {
   private stopped = false
   private hidden = document.hidden
-  private pending = false
+  private pending: FollowUp | null = null
   private active: PendingRead | null = null
   private timer: ReturnType<typeof setTimeout> | undefined
 
@@ -28,15 +36,12 @@ export class PollingLifecycle<T> {
 
   refresh = (): Promise<void> => {
     if (this.stopped || this.hidden) return Promise.resolve()
-    if (this.active) {
-      this.pending = true
-      return this.active.promise ?? Promise.resolve()
-    }
+    // The running read may predate the caller's action, so wait for the next one.
+    if (this.active) return (this.pending ??= followUp()).promise
     clearTimeout(this.timer)
     const read: PendingRead = { controller: new AbortController() }
     this.active = read
-    read.promise = this.run(read)
-    return read.promise
+    return this.run(read)
   }
 
   private async run(read: PendingRead) {
@@ -56,9 +61,10 @@ export class PollingLifecycle<T> {
 
   private finish() {
     this.active = null
-    if (this.pending) {
-      this.pending = false
-      void this.refresh()
+    const pending = this.pending
+    if (pending) {
+      this.pending = null
+      void this.refresh().then(pending.resolve)
     } else {
       this.timer = setTimeout(() => { void this.refresh() }, this.intervalMs)
     }
@@ -68,7 +74,8 @@ export class PollingLifecycle<T> {
     clearTimeout(this.timer)
     const read = this.active
     this.active = null
-    this.pending = false
+    this.pending?.resolve()
+    this.pending = null
     read?.controller.abort()
   }
 

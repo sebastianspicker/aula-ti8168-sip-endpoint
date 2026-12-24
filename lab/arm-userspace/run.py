@@ -22,7 +22,9 @@ from typing import Any
 ROOT = Path(__file__).resolve().parents[2]
 TESTS = (
     "test_control_frame", "test_control_protocol", "test_config_diagnostics",
-    "test_config_parse", "test_request_decode", "test_sdp", "test_pjsip_options",
+    "test_config_parse", "test_request_decode", "test_sdp", "test_pjsip_options", "test_media_rx",
+    "test_media_session", "test_endpoint", "test_rtsp_reorder",
+    "test_rtsp_client", "test_sdp_reinvite", "test_parser_fuzz",
     "check_config_explains_rejection",
 )
 LIMITS = [
@@ -229,7 +231,7 @@ def validate(run: Run, args: argparse.Namespace) -> None:
     run.command([str(tools["cmake"]), "--build", str(build), "--parallel", str(args.jobs)], timeout=600)
     tests = json.loads(run.command([str(tools["ctest"]), "--test-dir", str(build), "--show-only=json-v1"]))
     if sorted(item["name"] for item in tests["tests"]) != sorted(TESTS):
-        raise ValueError("CTest inventory differs from the eight required maintained checks")
+        raise ValueError("CTest inventory differs from the required maintained checks")
     for test in tests["tests"]:
         if test.get("command", [])[:len(emulator)] != emulator:
             raise ValueError(f"test bypasses the required ARM emulator: {test['name']}")

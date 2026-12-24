@@ -1,117 +1,79 @@
-/* Private native fallback queue. This is included only by pjsip.c after the
- * native sockaddr and transport-acquisition helpers are available. */
-static aula_status pjsip_authorize_fallback_transport(
-    aula_pjsip_instance *instance, aula_pjsip_dialog *dialog,
-    const aula_sip_transport_info *peer) {
+/* A private_lab peer that does not answer an INVITE over UDP gets one new
+ * call over TCP: when the INVITE fails, or halfway to its deadline. */
+static int pjsip_fallback_is_possible(const aula_pjsip_instance *instance,
+                                      const aula_pjsip_dialog *dialog) {
+  return instance->configuration->profile == AULA_ZOOM_PROFILE_PRIVATE_LAB &&
+         instance->allow_tcp_fallback != 0 &&
+         dialog->peer.transport == AULA_TRANSPORT_UDP &&
+         dialog->fallback_at_ns != 0U;
+}
+
+static void pjsip_plan_fallback(aula_pjsip_instance *instance,
+                                aula_pjsip_dialog *dialog,
+                                aula_deadline deadline) {
+  uint64_t now;
+  dialog->fallback_at_ns = 1U;
+  if (!pjsip_fallback_is_possible(instance, dialog) ||
+      aula_platform_monotonic_now(&now) != AULA_STATUS_OK) {
+    dialog->fallback_at_ns = 0U;
+    return;
+  }
+  dialog->fallback_at_ns = deadline.monotonic_ns <= now ? now + 1U :
+      now + (deadline.monotonic_ns - now) / 2U;
+}
+
+static aula_status pjsip_authorize_fallback(aula_pjsip_instance *instance,
+                                            aula_pjsip_dialog *dialog,
+                                            const aula_sip_transport_info *peer,
+                                            uint32_t cseq) {
   aula_sip_event event;
   aula_sip_dialog_update update;
-  if (instance == NULL || dialog == NULL || !aula_sip_transport_is_valid(peer))
-    return AULA_STATUS_INVALID_ARGUMENT;
   (void)memset(&event, 0, sizeof(event));
   (void)memset(&update, 0, sizeof(update));
   event.kind = AULA_SIP_EVENT_TRANSPORT_FALLBACK;
   event.transport = *peer;
-  /* Publish PJSIP's next CSeq before the replacement INVITE is built. */
-  update.local_cseq = dialog->dialog == NULL || dialog->dialog->local.cseq <= 0
-      ? 0U : (uint32_t)dialog->dialog->local.cseq;
+  /* The adapter expects the answers to the new INVITE under this CSeq. */
+  update.local_cseq = cseq;
   event.dialog_update = &update;
   return pjsip_emit_event(instance, dialog, &event);
 }
 
-static int pjsip_fallback_is_eligible(const aula_pjsip_instance *instance,
-                                      const aula_pjsip_dialog *dialog,
-                                      const pjsip_transaction *transaction) {
-  return instance != NULL && dialog != NULL && transaction != NULL &&
-      instance->profile == AULA_ZOOM_PROFILE_PRIVATE_LAB &&
-      instance->allow_tcp_fallback != 0 &&
-      dialog->peer.transport == AULA_TRANSPORT_UDP &&
-      dialog->fallback_attempts == 0U && dialog->fallback_pending == 0 &&
-      dialog->initial_invite_cseq != 0U &&
-      transaction->method.id == PJSIP_INVITE_METHOD && transaction->cseq > 0 &&
-      (uint32_t)transaction->cseq == dialog->initial_invite_cseq;
-}
-
-static int pjsip_schedule_tcp_fallback(aula_pjsip_instance *instance,
-                                       aula_pjsip_dialog *dialog,
-                                       pjsip_transaction *transaction) {
-  aula_sip_transport_info peer;
-  if (!pjsip_fallback_is_eligible(instance, dialog, transaction)) return 0;
-  peer = dialog->peer;
+/* May free the dialog. */
+static void pjsip_fall_back_to_tcp(aula_pjsip_instance *instance,
+                                   aula_pjsip_dialog *dialog) {
+  aula_sip_transport_info peer = dialog->peer;
+  uint32_t cseq = (uint32_t)dialog->dialog->local.cseq;
+  aula_status status;
   peer.transport = AULA_TRANSPORT_TCP;
-  /* Consume the sole retry before authorization so neither a denial nor a
-   * TCP failure can cause another cleartext connection attempt. */
-  ++dialog->fallback_attempts;
-  if (pjsip_authorize_fallback_transport(instance, dialog, &peer) !=
-      AULA_STATUS_OK)
-    return 0;
-  dialog->fallback_peer = peer;
-  dialog->fallback_pending = 1;
-  dialog->fallback_next = instance->fallback_head;
-  instance->fallback_head = dialog;
-  return 1;
+  /* Only one attempt, whether it is refused or fails. */
+  dialog->fallback_at_ns = 0U;
+  status = pjsip_authorize_fallback(instance, dialog, &peer, cseq);
+  if (status == AULA_STATUS_OK) {
+    pjsip_release_native_call(instance, dialog);
+    dialog->peer = peer;
+    status = pjsip_start_native_call(instance, dialog, cseq);
+  } else if (dialog->invite != NULL) {
+    return; /* The INVITE over UDP is still waiting for an answer. */
+  } else {
+    cseq = dialog->initial_invite_number;
+  }
+  if (status == AULA_STATUS_OK) return;
+  pjsip_log_failure("fallback", (int)status, 0);
+  pjsip_emit_transaction_failure(instance, dialog, dialog,
+                                 AULA_SIP_METHOD_INVITE, cseq,
+                                 AULA_SIP_EVENT_TRANSPORT_ERROR,
+                                 "transport_failure");
 }
 
-static void pjsip_remove_pending_fallback(aula_pjsip_instance *instance,
-                                          aula_pjsip_dialog *dialog) {
-  aula_pjsip_dialog **cursor;
-  if (instance == NULL || dialog == NULL) return;
-  for (cursor = &instance->fallback_head; *cursor != NULL;
-       cursor = &(*cursor)->fallback_next) {
-    if (*cursor == dialog) {
-      *cursor = dialog->fallback_next;
-      break;
+static void pjsip_run_due_fallbacks(aula_pjsip_instance *instance,
+                                    uint64_t now) {
+  aula_pjsip_dialog *dialog = instance->guard_head;
+  while (dialog != NULL) {
+    if (dialog->fallback_at_ns == 0U || now < dialog->fallback_at_ns) {
+      dialog = dialog->guard_next;
+      continue;
     }
+    pjsip_fall_back_to_tcp(instance, dialog);
+    dialog = instance->guard_head;
   }
-  dialog->fallback_next = NULL;
-  dialog->fallback_pending = 0;
-}
-
-static aula_status pjsip_select_fallback_transport(
-    aula_pjsip_instance *instance, aula_pjsip_dialog *dialog) {
-  pjsip_transport *replacement = NULL;
-  pjsip_transport *previous;
-  pjsip_tpselector selector;
-  pj_sockaddr remote;
-  int remote_length;
-  aula_status status;
-  if (instance == NULL || dialog == NULL || dialog->fallback_pending == 0 ||
-      dialog->fallback_peer.transport != AULA_TRANSPORT_TCP)
-    return AULA_STATUS_INVALID_ARGUMENT;
-  status = pjsip_peer_to_sockaddr(&dialog->fallback_peer, &remote, &remote_length);
-  if (status != AULA_STATUS_OK) return status;
-  if (pjsip_acquire_authorized_transport(instance, NULL, &dialog->fallback_peer,
-                                         &remote, remote_length,
-                                         &replacement) != PJ_SUCCESS)
-    return AULA_STATUS_IO_ERROR;
-  (void)memset(&selector, 0, sizeof(selector));
-  selector.type = PJSIP_TPSELECTOR_TRANSPORT;
-  selector.u.transport = replacement;
-  pjsip_dlg_inc_lock(dialog->dialog);
-  status = pjsip_dlg_set_transport(dialog->dialog, &selector) == PJ_SUCCESS
-      ? AULA_STATUS_OK : AULA_STATUS_IO_ERROR;
-  pjsip_dlg_dec_lock(dialog->dialog);
-  if (status != AULA_STATUS_OK) {
-    pjsip_transport_dec_ref(replacement);
-    return status;
-  }
-  previous = dialog->transport;
-  dialog->transport = replacement;
-  dialog->peer = dialog->fallback_peer;
-  dialog->fallback_pending = 0;
-  if (previous != NULL) pjsip_transport_dec_ref(previous);
-  return AULA_STATUS_OK;
-}
-
-static aula_status pjsip_retry_pending_fallback(
-    aula_pjsip_instance *instance, aula_pjsip_dialog *dialog) {
-  aula_status status;
-  if (dialog == NULL || dialog->fallback_pending == 0) return AULA_STATUS_OK;
-  status = pjsip_select_fallback_transport(instance, dialog);
-  if (status != AULA_STATUS_OK) return status;
-  return pjsip_send_dialog_request(instance, dialog, &pjsip_invite_method,
-                                   AULA_SIP_METHOD_INVITE,
-                                   dialog->dialog == NULL ? 0 :
-                                       (int)dialog->dialog->local.cseq,
-                                   (aula_bytes){dialog->initial_offer,
-                                                 dialog->initial_offer_length});
 }

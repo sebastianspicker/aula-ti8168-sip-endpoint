@@ -6,6 +6,9 @@
 #define AULA_RX_PLAYOUT_MAX_PACKETS 8U
 /* Packets further than this from the expected sequence restart the buffer. */
 #define AULA_RX_PLAYOUT_RESYNC_DISTANCE 64U
+/* More waiting packets than this are played early, so that a stall or a fast
+ * sender cannot build up a lasting delay. */
+#define AULA_RX_PLAYOUT_TARGET_PACKETS 3U
 
 typedef struct aula_rx_playout_packet {
   aula_rtp_header header;
@@ -37,6 +40,8 @@ typedef struct aula_rx_playout {
 void aula_rx_playout_init(aula_rx_playout *playout, uint64_t packet_interval_ns,
                            uint64_t reorder_hold_ns);
 void aula_rx_playout_reset(aula_rx_playout *playout);
+/* Starts over with another stream and keeps the statistics. */
+void aula_rx_playout_restart(aula_rx_playout *playout);
 aula_status aula_rx_playout_push(aula_rx_playout *playout,
                                    const aula_rtp_packet *packet,
                                    uint64_t now_ns);

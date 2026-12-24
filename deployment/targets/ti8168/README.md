@@ -61,6 +61,22 @@ and its ownership records before the same-version check. Changed published bytes
 stop recovery; removal refuses pending transactions or orphaned bootstrap staging
 files. Keep the helper alongside the installer when assembling a transfer.
 
+A rerun of the installer continues an installation that a power cut or a lost
+connection interrupted, or whose first start failed. It takes over a file that
+the interrupted run left without a journal row, or a release that is recorded
+but not active, only if root owns it and its bytes are those of this run. The
+managed passwd source counts as such if it is `root-ssh-passwd.before` plus
+exactly the three `aula-*` accounts that this run would add. Anything else stops
+the installer and is named. Hidden `releases/.staging-VERSION-PID` folders of
+interrupted runs are deleted.
+If that run has already published the release, only the reserve of 2 MiB has to
+be free.
+
+"Release is already active" means that there is nothing left to install. If the
+interrupted run used `--start`, run `live-start.sh enable-autostart` then. To
+repeat an installation of the active version, install the payload under another
+version name.
+
 Installation is inert by default. `--start` starts only after the fixed vendor
 media-readiness helper and service health checks pass. Failure stops the new
 release and restores the prior selector when one exists.
@@ -84,6 +100,14 @@ environment override for that production gate. A failed start attempts to stop
 every managed component and release the runtime state mount. Stop likewise
 attempts every cleanup step before reporting an aggregate failure.
 
+`start` and `enable-autostart` leave healthy running services alone. If only some
+of the services are still running, `start` changes nothing and says so; run
+`stop`, then `start`.
+
+Service and nginx logs lie on flash. While a service runs, its log is cut back to
+the newest 256 KiB once it exceeds 1 MiB. nginx does not log the routes that the
+console polls; the gateway log still names every change.
+
 The physical start profile selects `/usr/bin/ffmpeg` through
 `AULA_SIPD_RECEIVE_MONITOR`. It verifies that this firmware executable is a
 root-owned, non-writable regular executable before starting services. The SIP
@@ -97,12 +121,20 @@ marker recorded in the ownership journal. Installing the rows alone cannot
 start the product. `start.sh enable-autostart` publishes the marker only after
 service health succeeds. Runtime readiness markers and the autostart sentinel
 require safe root-owned parents and reject symlink leaves; absent files are
-created exclusively.
+created exclusively. Each boot has one start attempt. A held operation lock or
+service users that do not resolve yet do not use it up.
 
-Automatic startup retains the latest attempt's output in
-`/run/aula-ti8168-sip-endpoint-autostart.log`, a root-only file truncated on each attempt.
-The log is temporary and does not survive a reboot. Inspect it when cron
-cannot bring up the console.
+While autostart is enabled, the same cron job restarts a service that has
+crashed, at most three times within ten minutes. After that it leaves the
+services alone until an operator runs `live-start.sh stop` and `live-start.sh
+start`, or the board boots. A crash leaves a PID file without a process. A stop
+with `live-start.sh stop` switches this off until the next start, even if the
+stop itself was cut off, so a stopped service stays stopped.
+
+Automatic startup keeps the output of the latest attempt and of later restarts
+in `/run/aula-ti8168-sip-endpoint-autostart.log`, a root-only file. It does not
+survive a reboot. Inspect it when cron cannot bring up the console or has given
+up on a service.
 
 Cron and enable-marker changes use explicit prepared/applied transactions,
 durable phase writes, and recovery on every lifecycle entry point. External
@@ -115,7 +147,8 @@ private target IPv4 address, interface, expected target MAC, approved SSH host-k
 fingerprint, management port, payload path, version, and operator account. Keep
 the real target address in private operator records outside maintained source.
 The helper verifies only the named
-target and performs no subnet discovery. Authentication remains interactive;
+target and performs no subnet discovery. The target refuses the payload before unpacking
+it when its free space is less than twice the payload plus 2 MiB. Authentication remains interactive;
 credentials are never accepted in arguments, stored, or logged.
 
 ```sh
@@ -177,7 +210,7 @@ the runtime mount before activation. The SIP CA bundle is independent of the
 console's HTTPS server certificate and key.
 
 Before dropping privileges, service startup reads the current DHCP resolver
-file and passes up to three IPv4 nameservers through `AULA_SIPD_DNS_SERVERS`
+file and passes its first three valid IPv4 nameservers through `AULA_SIPD_DNS_SERVERS`
 to the SIP daemon only. The daemon configures the system resolver with those
 addresses and retains its normal peer authorization and TLS verification.
 This avoids granting access through the vendor's root-only directories. A
@@ -210,6 +243,14 @@ and blocks removal until this command validates and completes the recorded
 state. Recovery paths are temporary transaction evidence and never become
 persistent ownership-journal entries.
 
+After a power cut, look for `private-lab-transaction` in the state root. If it
+exists, run the same command again; it completes the replacement. If it does not
+exist but the command reports staging state, nothing was published yet and the
+old pair is still in place. Delete the hidden files that are there, then run the
+command again: `.aula-sipd.private-lab.stage` in the state root, and in `tls/`
+`.server.crt.private-lab.stage`, `.server.key.private-lab.stage`,
+`.server.crt.private-lab.recovery` and `.server.key.private-lab.recovery`.
+
 ## Rollback and removal
 
 Release arguments accept letters, digits, dots, underscores, and hyphens, but
@@ -229,8 +270,20 @@ after health succeeds:
 sh /var/lib/cbox/aula-ti8168-sip-endpoint/live-rollback.sh --to VERSION
 ```
 
-`live-remove.sh --apply` removes verified releases and managed runtime binds but
-retains the audit journal and product SIP/TLS state. `--purge-owned-state`
+Every upgrade keeps the older releases. This command deletes one of them:
+
+```sh
+sh /var/lib/cbox/aula-ti8168-sip-endpoint/live-remove.sh --release VERSION
+```
+
+It refuses the active release and the newest other one, which is the way back if
+the active one fails. After a failed upgrade the newest other one is the release
+that failed: keep the older one that last worked, too.
+
+`live-remove.sh --apply` removes verified releases, the managed runtime binds and
+the service accounts, but retains the audit journal and product SIP/TLS state.
+Afterwards the product can be installed again, with the same state, or purged.
+`--purge-owned-state`
 attempts final removal only after validating the complete ownership journal,
 configuration/TLS records, transactions, mount ancestry, and target objects:
 
@@ -238,15 +291,30 @@ configuration/TLS records, transactions, mount ancestry, and target objects:
 sh /var/lib/cbox/aula-ti8168-sip-endpoint/live-remove.sh --purge-owned-state
 ```
 
+After a reboot in which nothing was started, run `live-start.sh stop` once before
+any removal: it restores the group mount, which removal checks. An interrupted
+removal is continued by the next call of `live-remove.sh`; until then the
+installer refuses to run.
+
 Missing, duplicate, malformed, unowned, changed, or unexpected state fails
 closed. `install.sh` always creates `device/` (job store, OEM credentials,
 service log). The purge refuses to start, before deleting anything, while
 `device/` exists; add `--purge-device-state` to remove it. The flag deletes only
 a root-owned 0700 real directory holding exactly the known files (`jobs.json`,
 `jobs.pending`, `jobs.lock`, `listener.lock`, `oem-credentials.json`,
-`oem-credentials.pending`, `service.log`) and rejects anything else.
+`oem-credentials.pending`, `service.log`, `service.log.1`) and rejects anything
+else. In the other state folders the purge also accepts what an interrupted write
+or an older release leaves behind: `service.log.1`, `gateway/.account.json.pending`,
+`gateway/.account.json.tmp.` with 16 hexadecimal digits, and
+`sip/.aula-settings-PID-N`.
 
-Do not delete preserved paths manually. Neither removal mode removes the
+An object that the profile did not record also stops the purge before it deletes
+anything. After a power cut this can be a hidden `releases/.staging-*` or
+`.live-incoming-*` folder, or a hidden temporary file. Inspect it, delete it by
+hand, and run the purge again. An interrupted purge can be rerun; if the installed
+`live-remove.sh` is already gone, use `remove.sh` from the transferred scripts.
+
+Do not delete other preserved paths manually. Neither removal mode removes the
 separately owned root-SSH substrate, so a successful project purge is not
 restoration of the original device security posture.
 
@@ -255,9 +323,8 @@ restoration of the original device security posture.
 Earlier installers gave `aula-web`, `aula-gateway`, `aula-sip` and all eight
 service groups the same ID, 1000, which a pre-existing account also uses. The
 fixed installer allocates distinct IDs, but only when it creates the identities.
-`--apply` keeps the journal and the group overlay, so a reinstall after
-`--apply` alone reuses the old IDs (and skips re-adding the users); migrate with
-a purge instead. The purge deletes the state files listed below, so copy them
+`--apply` keeps the group overlay, so a reinstall after `--apply` alone reuses the
+old IDs; migrate with a purge instead. The purge deletes the state files listed below, so copy them
 off the device first.
 
 1. Copy `gateway/account.json`, `sip/settings.json`, `tls/server.crt`,
@@ -269,20 +336,31 @@ off the device first.
    those off too if you need them). If the passwd
    restore itself fails, wait one minute for the managed root-SSH apply job and
    rerun the purge.
-3. Reinstall with the fixed `install.sh`. Check that `id -u aula-web
+3. Reboot. Until then `/run/aula-device` keeps the old group ID.
+4. Reinstall with the fixed `install.sh`. Check that `id -u aula-web
    aula-gateway aula-sip` prints three distinct values, none of them 1000.
-4. The installer re-chowns the state directories (`gateway`, `nginx`, `tls`,
+5. Restore the TLS pair through `configure-private-lab.sh --tls-cert … --tls-key …`,
+   which also records it. A pair copied by hand is not recorded and blocks a later
+   purge.
+6. Run `live-start.sh start` once, which creates `sip/`, then `live-start.sh stop`.
+7. The installer re-chowns the state directories (`gateway`, `nginx`, `tls`,
    `device`) on every run, but never the files inside them. `aula-sipd.conf`,
    `gateway.conf` and the bootstrap token are generated fresh with the new UIDs;
-   do not restore them. Put the copied files back and re-own each one
-   explicitly (`B` is `/var/lib/cbox/aula-ti8168-sip-endpoint`):
+   do not restore them. Put the other copied files back, re-own each one
+   explicitly and record the optional SIP CA:
 
 ```sh
+B=/var/lib/cbox/aula-ti8168-sip-endpoint
 chown aula-gateway:aula-gateway "$B/gateway/account.json"
 chown aula-sip:aula-sip "$B/sip/settings.json"
-chown root:aula-web-tls "$B/tls/server.crt" "$B/tls/server.key"
 chown aula-sip:root "$B/tls/sip-ca.crt"
+chmod 0600 "$B/gateway/account.json" "$B/sip/settings.json" "$B/tls/sip-ca.crt"
+printf '%s\n' "file:$B/tls/sip-ca.crt" \
+  "sha256:$B/tls/sip-ca.crt:$(sha256sum "$B/tls/sip-ca.crt" | cut -d ' ' -f 1)" \
+  >> "$B/live-owned-files"
 ```
+
+8. Start the services with `live-start.sh start`.
 
 Do not use `find -uid 1000` to find files to re-own: UID 1000 is also a
 pre-existing account, and its files must keep their owner.

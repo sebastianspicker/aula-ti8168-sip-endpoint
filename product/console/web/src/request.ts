@@ -8,6 +8,14 @@ function interruption(code: 'REQUEST_TIMEOUT' | 'REQUEST_ABORTED'): ApiError {
   return { code, message: code === 'REQUEST_TIMEOUT' ? 'The device request timed out.' : 'The device request was cancelled.', status: 0 }
 }
 
+function statusError(status: number): ApiError {
+  const message = status === 429 || status === 503 ? 'Too many attempts or the device is busy, wait a moment.'
+    : status === 502 || status === 504 ? "The device service isn't responding."
+    : status === 413 ? 'The request is too large.'
+    : 'The device rejected this request.'
+  return { code: `HTTP_${status}`, message, status }
+}
+
 function decode<T>(response: Response, payload: unknown): ApiResult<T> {
   if (!isRecord(payload)) throw { code: 'BACKEND_PROTOCOL', message: 'The device response was invalid.', status: 502 } satisfies ApiError
   if (!response.ok || payload.ok === false) {
@@ -25,12 +33,13 @@ function decode<T>(response: Response, payload: unknown): ApiResult<T> {
 }
 
 async function readJson<T>(url: string, init: RequestInit): Promise<ApiResult<T>> {
-  let response: Response
+  let response: Response | undefined
   let payload: unknown
   try {
     response = await fetch(url, init)
     payload = await response.json()
   } catch (error) {
+    if (error instanceof SyntaxError && response && !response.ok) throw statusError(response.status)
     if (error instanceof SyntaxError) throw { code: 'BACKEND_PROTOCOL', message: 'The device response was invalid.', status: 502 } satisfies ApiError
     throw { code: 'NETWORK_UNAVAILABLE', message: 'The console cannot reach the device.', status: 0 } satisfies ApiError
   }

@@ -28,7 +28,8 @@ static aula_status foreground_credential_provider(
 }
 
 static void usage(FILE *stream) {
-  (void)fputs("usage: aula-sipd --version | --check-config PATH | --self-test | --fixture-call | --foreground (--config PATH | --config-fd FD)\n", stream);
+  (void)fputs("usage: aula-sipd --version | --check-config PATH | --self-test | --fixture-call | --foreground (--config PATH | --config-fd FD)\n"
+              "--config-fd needs a sealed memfd, which Linux offers since 3.17\n", stream);
 }
 
 static int self_test(void) {
@@ -126,6 +127,7 @@ static int foreground_runtime_config(aula_config *config) {
   aula_media_renderer renderer;
   aula_status status;
   int renderer_created = 0;
+  int running = 0;
   int result = EXIT_RUNTIME;
   view = aula_config_get_view(config);
   if (view == NULL || !view->foreground) { aula_config_destroy(config); return EXIT_CONFIG; }
@@ -168,12 +170,15 @@ static int foreground_runtime_config(aula_config *config) {
     goto cleanup;
   }
   status = aula_endpoint_create(config, &endpoint_options, &endpoint);
-  if (status != AULA_STATUS_OK ||
-      aula_platform_install_signal_handlers() != AULA_STATUS_OK) goto cleanup;
+  if (status == AULA_STATUS_OK) status = aula_platform_install_signal_handlers();
+  if (status != AULA_STATUS_OK) goto cleanup;
+  running = 1;
   result = poll_foreground_endpoint(endpoint, &status);
 cleanup:
   if (result != 0)
-    (void)fprintf(stderr, "foreground startup failed: status=%d\n", (int)status);
+    (void)fprintf(stderr, "%s: status=%d\n",
+                  running != 0 ? "the SIP service failed" : "foreground startup failed",
+                  (int)status);
   aula_endpoint_destroy(endpoint);
   if (renderer_created != 0 && renderer.vtable != NULL &&
       renderer.vtable->destroy != NULL) renderer.vtable->destroy(&renderer);
@@ -221,14 +226,14 @@ static int foreground_runtime_fd(const char *value) {
   unsigned long parsed;
   aula_config *config = NULL;
   aula_config_diagnostic diagnostic;
-  if (value == NULL || value[0] == '\0') return EXIT_CONFIG;
-  for (cursor = value; *cursor != '\0'; ++cursor) {
-    if (*cursor < '0' || *cursor > '9') return EXIT_CONFIG;
-  }
+  for (cursor = value; *cursor >= '0' && *cursor <= '9'; ++cursor) {}
   errno = 0;
   parsed = strtoul(value, &end, 10);
-  if (errno != 0 || end == value || *end != '\0' || parsed > INT_MAX)
+  if (cursor == value || *cursor != '\0' || errno != 0 || *end != '\0' ||
+      parsed > INT_MAX) {
+    (void)fprintf(stderr, "aula-sipd: --config-fd needs a descriptor number\n");
     return EXIT_CONFIG;
+  }
   if (aula_config_load_fd_diagnosed((int)parsed, &config, &diagnostic) != AULA_STATUS_OK)
     return report_config_failure(&diagnostic);
   return foreground_runtime_config(config);
@@ -246,7 +251,16 @@ static int check_config(const char *path) {
   aula_config_diagnostic diagnostic;
   aula_status status = aula_config_load_file_diagnosed(path, &config, &diagnostic);
   if (status != AULA_STATUS_OK) return report_config_failure(&diagnostic);
+  /* Without a SIP URI there is no endpoint to check. */
+  if (aula_config_get_view(config)->sip_uri[0] != '\0')
+    status = aula_endpoint_check_config(config);
   aula_config_destroy(config);
+  if (status != AULA_STATUS_OK) {
+    (void)fprintf(stderr, "aula-sipd: configuration rejected: runtime.settings_file: "
+                  "the saved settings are unreadable or contradict this configuration, "
+                  "or a [sip] value is refused by the endpoint\n");
+    return EXIT_CONFIG;
+  }
   (void)puts("configuration: valid");
   return 0;
 }

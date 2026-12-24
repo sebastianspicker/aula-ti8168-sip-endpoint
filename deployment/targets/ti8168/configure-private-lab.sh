@@ -142,8 +142,27 @@ require_services_stopped() {
     done
 }
 acquire_lock() {
-    mkdir "$LOCK" 2>/dev/null || die 'another live operation is active or its lock requires reconciliation'
-    printf '%s\n' "$$" > "$LOCK/pid" || { rmdir "$LOCK" 2>/dev/null || true; die 'cannot record live operation lock owner'; }
+    if mkdir "$LOCK" 2>/dev/null; then printf '%s\n' "$$" > "$LOCK/pid"; return; fi
+    [ -d "$LOCK" ] && [ ! -L "$LOCK" ] || die 'live operation lock is unsafe'
+    # A crash between mkdir and the pid write leaves an empty lock; reclaim it once it is stale.
+    if [ ! -e "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] && [ -n "$(find "$LOCK" -prune -mmin +1 2>/dev/null)" ]; then
+        rm -f "$LOCK"/stale.*
+        (set -C; printf '%s\n' "$$" > "$LOCK/pid") 2>/dev/null || die 'another live operation is active'
+        return
+    fi
+    [ -f "$LOCK/pid" ] && [ ! -L "$LOCK/pid" ] || die 'another live operation is active'
+    pid=$(cat "$LOCK/pid") || die 'another live operation is active'
+    case $pid in ''|*[!0-9]*) die 'live operation lock is unsafe' ;; esac
+    kill -0 "$pid" 2>/dev/null && die 'another live operation is active'
+    # The owner is dead. Only one of several contenders can rename its record;
+    # one that got the record of a new owner instead puts it back.
+    mv "$LOCK/pid" "$LOCK/stale.$$" 2>/dev/null || die 'another live operation is active'
+    if [ "$(cat "$LOCK/stale.$$")" != "$pid" ]; then
+        mv "$LOCK/stale.$$" "$LOCK/pid"
+        die 'another live operation is active'
+    fi
+    printf '%s\n' "$$" > "$LOCK/pid"
+    rm -f "$LOCK/stale.$$"
 }
 release_lock() {
     # A transaction file owns the stage/recovery files; without one they are this run's orphans.
@@ -408,6 +427,9 @@ journal_entry_once "file:$CONFIG" || die 'installed SIP configuration is not uni
 acquire_lock
 trap release_lock 0
 trap 'exit 1' 1 2 15
+for unfinished in "$BASE/purge-transaction" "$BASE/remove-transaction"; do
+    [ ! -e "$unfinished" ] && [ ! -L "$unfinished" ] || die "a removal is unfinished; run live-remove.sh again with the same option: $unfinished"
+done
 if [ -e "$PRIVATE_LAB_TX" ] || [ -L "$PRIVATE_LAB_TX" ]; then
     complete_private_lab_transaction
     printf '%s\n' 'configure-private-lab: recovered and completed the interrupted private-lab transaction'
@@ -504,7 +526,7 @@ rtsp_reconnect_limit = 3
 local_rtp_port_min = 40000
 local_rtp_port_max = 40100
 rtp_mtu = 1200
-video_queue_frames = 8
+video_queue_frames = 128
 audio_queue_frames = 10
 child_uid = 65534
 child_gid = 65534

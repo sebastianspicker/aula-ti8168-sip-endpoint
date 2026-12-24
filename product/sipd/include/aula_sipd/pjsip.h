@@ -33,12 +33,6 @@ aula_status aula_pjsip_driver_configure(
     const aula_pjsip_driver_options *options,
     aula_sip_driver_config *out_config);
 
-/* Produces an opaque aula_sip_driver. When PJSIP support was not selected at
- * configuration time the returned driver is metadata-only and follows the
- * existing UNSUPPORTED adapter path. */
-aula_status aula_pjsip_driver_create(
-    const aula_pjsip_driver_options *options, aula_sip_driver **out_driver);
-
 int aula_pjsip_driver_is_available(void);
 
 #ifdef __cplusplus

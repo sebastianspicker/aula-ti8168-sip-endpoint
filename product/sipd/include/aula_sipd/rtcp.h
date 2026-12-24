@@ -56,8 +56,6 @@ typedef struct aula_rtcp_feedback {
 } aula_rtcp_feedback;
 
 typedef struct aula_rtcp_feedback_policy {
-  int accept_pli;
-  int accept_fir;
   int emit_pli;
   int emit_fir;
 } aula_rtcp_feedback_policy;
@@ -66,21 +64,12 @@ typedef struct aula_rtcp_reporter_config {
   uint32_t local_ssrc;
   const char *local_cname;
   uint32_t report_interval_ms;
-  aula_rtcp_feedback_policy feedback_policy;
-  uint32_t feedback_media_ssrc;
-  /* Zero disables coalescing.  Otherwise each media SSRC accepts at most one
-   * inbound PLI/FIR during this monotonic interval. */
-  uint32_t feedback_minimum_interval_ms;
 } aula_rtcp_reporter_config;
 
 typedef struct aula_rtcp_reporter_state {
   uint32_t local_ssrc;
   uint64_t last_sender_report_ns;
   uint64_t last_receiver_report_ns;
-  uint64_t last_bye_ns;
-  uint64_t accepted_feedback;
-  uint64_t rejected_feedback;
-  uint64_t rate_limited_feedback;
   int bye_sent;
 } aula_rtcp_reporter_state;
 
@@ -95,8 +84,6 @@ aula_status aula_rtcp_build_sender_report(const aula_rtcp_sender_metrics *metric
 aula_status aula_rtcp_append_sdes_cname(uint32_t ssrc, const char *cname,
                                           aula_mutable_bytes *compound);
 aula_status aula_rtcp_build_bye(uint32_t ssrc, aula_mutable_bytes *output);
-aula_status aula_rtcp_get_feedback(aula_bytes input,
-                                     aula_rtcp_feedback *out_feedback);
 aula_status aula_rtcp_build_feedback(const aula_rtcp_feedback *feedback,
                                        const aula_rtcp_feedback_policy *policy,
                                        aula_mutable_bytes *output);
@@ -108,13 +95,8 @@ aula_status aula_rtcp_reporter_build_sender_report(aula_rtcp_reporter *reporter,
 aula_status aula_rtcp_reporter_build_receiver_report(aula_rtcp_reporter *reporter,
                                                         const aula_rtcp_report_metrics *metrics,
                                                         aula_mutable_bytes *output);
-aula_status aula_rtcp_reporter_accept_feedback(aula_rtcp_reporter *reporter,
-                                                  aula_bytes input,
-                                                  aula_rtcp_feedback *out_feedback);
 aula_status aula_rtcp_reporter_build_bye(aula_rtcp_reporter *reporter,
                                            aula_mutable_bytes *output);
-aula_status aula_rtcp_reporter_get_state(const aula_rtcp_reporter *reporter,
-                                           aula_rtcp_reporter_state *out_state);
 void aula_rtcp_reporter_destroy(aula_rtcp_reporter *reporter);
 
 #ifdef __cplusplus

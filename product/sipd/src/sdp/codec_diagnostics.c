@@ -1,6 +1,6 @@
+#include "aula_sipd/log.h"
 #include "sdp_internal.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -96,8 +96,8 @@ static void aula_sdp_log_unmapped_payloads(
         aula_sdp_find_codec_const(media, (uint8_t)payload) == NULL &&
         media->mapped_payload_types[payload] == 0U &&
         (media->is_video || payload != 9U))
-      (void)fprintf(stderr,
-          "aula-sipd: sdp-stage=declared-unmapped video=%d payload=%u\n",
+      aula_log_diagnostic(AULA_LOG_INFO,
+      "sdp-stage=declared-unmapped video=%d payload=%u",
           video, payload);
   }
 }
@@ -108,8 +108,8 @@ static void aula_sdp_log_media_codecs(const aula_sdp_stored_media *media,
   for (index = 0U; index < media->value.codec_count; ++index) {
     const aula_sdp_codec *codec = &media->codecs[index];
     aula_sdp_fmtp_diagnostic fmtp = aula_sdp_diagnostic_fmtp(codec);
-    (void)fprintf(stderr,
-        "aula-sipd: sdp-stage=codec-summary remote=%d video=%d payload=%u codec=%d rate=%lu channels=%u h264_compatible=%d profile_present=%d profile=%lu packetization_present=%d packetization=%lu level_asymmetry_present=%d level_asymmetry=%lu max_fs_present=%d max_fs=%lu max_mbps_present=%d max_mbps=%lu rtp=%u rtcp=%u mux=%d srtp=%d\n",
+    aula_log_diagnostic(AULA_LOG_INFO,
+      "sdp-stage=codec-summary remote=%d video=%d payload=%u codec=%d rate=%lu channels=%u h264_compatible=%d profile_present=%d profile=%lu packetization_present=%d packetization=%lu level_asymmetry_present=%d level_asymmetry=%lu max_fs_present=%d max_fs=%lu max_mbps_present=%d max_mbps=%lu rtp=%u rtcp=%u mux=%d srtp=%d",
         remote, video, (unsigned)codec->payload_type, (int)codec->kind,
         (unsigned long)codec->clock_rate, (unsigned)codec->channels,
         aula_sdp_h264_fmtp_is_compatible(codec->format_parameters),
@@ -126,8 +126,8 @@ static void aula_sdp_log_media_codecs(const aula_sdp_stored_media *media,
 static void aula_sdp_log_media_diagnostics(
     const aula_sdp_stored_media *media, int strict_offer, int remote,
     int video) {
-  (void)fprintf(stderr,
-      "aula-sipd: sdp-stage=media-summary remote=%d video=%d reason=%d profile=%d direction=%d present=%d codecs=%lu unmapped=%u srtp=%d\n",
+  aula_log_diagnostic(AULA_LOG_INFO,
+      "sdp-stage=media-summary remote=%d video=%d reason=%d profile=%d direction=%d present=%d codecs=%lu unmapped=%u srtp=%d",
       remote, video,
       aula_sdp_validation_reason(media, strict_offer, video),
       (int)media->value.profile, (int)media->value.direction, media->present,
@@ -142,5 +142,4 @@ void aula_sdp_log_codec_diagnostics(const aula_sdp_session *session,
   if (session == NULL) return;
   aula_sdp_log_media_diagnostics(&session->video, strict_offer, remote, 1);
   aula_sdp_log_media_diagnostics(&session->audio, strict_offer, remote, 0);
-  (void)fflush(stderr);
 }

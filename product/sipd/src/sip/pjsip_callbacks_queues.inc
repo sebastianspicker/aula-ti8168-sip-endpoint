@@ -1,5 +1,5 @@
-/* Deferred response and native-terminal queues share pjsip.c's private
- * types and static helpers; keep this fragment included before callbacks. */
+/* Calls that PJSIP has ended on its own. The endpoint hears about them after
+ * PJSIP has returned from its event handling. */
 static void pjsip_remove_terminal_event(aula_pjsip_instance *instance,
                                         aula_pjsip_dialog *dialog) {
   aula_pjsip_dialog *previous = NULL;
@@ -11,18 +11,20 @@ static void pjsip_remove_terminal_event(aula_pjsip_instance *instance,
     previous = cursor;
     cursor = cursor->terminal_next;
   }
-  if (cursor == NULL) {
-    dialog->terminal_queued = 0;
-    dialog->terminal_next = NULL;
-    return;
+  if (cursor != NULL) {
+    if (previous == NULL)
+      instance->terminal_head = cursor->terminal_next;
+    else
+      previous->terminal_next = cursor->terminal_next;
+    if (instance->terminal_tail == cursor) instance->terminal_tail = previous;
   }
-  if (previous == NULL)
-    instance->terminal_head = cursor->terminal_next;
-  else
-    previous->terminal_next = cursor->terminal_next;
-  if (instance->terminal_tail == cursor) instance->terminal_tail = previous;
-  cursor->terminal_queued = 0;
-  cursor->terminal_next = NULL;
+  dialog->terminal_queued = 0;
+  dialog->terminal_next = NULL;
+}
+
+static int pjsip_connection_is_lost(const pjsip_transport *transport) {
+  return transport != NULL && PJSIP_TRANSPORT_IS_RELIABLE(transport) &&
+         (transport->is_shutdown != 0 || transport->is_destroying != 0);
 }
 
 static void pjsip_queue_terminal_event(aula_pjsip_instance *instance,
@@ -40,159 +42,54 @@ static void pjsip_queue_terminal_event(aula_pjsip_instance *instance,
   instance->terminal_tail = dialog;
 }
 
-static aula_status pjsip_drain_terminal_events(
-    aula_pjsip_instance *instance) {
-  while (instance != NULL && instance->terminal_head != NULL) {
+/* A signed request could not be sent. PJSIP may have ended the session already
+ * and queued that end without the reason. */
+static void pjsip_queue_lost_connection(aula_pjsip_instance *instance,
+                                        aula_pjsip_dialog *dialog) {
+  dialog->connection_lost = 1;
+  pjsip_queue_terminal_event(instance, dialog, PJSIP_SC_GONE);
+}
+
+/* PJSIP does not report that a connection has ended while nothing is sent. */
+static void pjsip_end_disconnected_calls(aula_pjsip_instance *instance) {
+  aula_pjsip_dialog *dialog;
+  for (dialog = instance->guard_head; dialog != NULL; dialog = dialog->guard_next) {
+    if (dialog->closing == 0 && dialog->invite != NULL &&
+        dialog->invite->state == PJSIP_INV_STATE_CONFIRMED &&
+        pjsip_connection_is_lost(dialog->transport))
+      pjsip_queue_terminal_event(instance, dialog, PJSIP_SC_GONE);
+  }
+}
+
+static void pjsip_drain_terminal_events(aula_pjsip_instance *instance) {
+  while (instance->terminal_head != NULL) {
     aula_pjsip_dialog *dialog = instance->terminal_head;
     aula_sip_event event;
-    int status_code = dialog->native_status_code;
     pjsip_remove_terminal_event(instance, dialog);
     (void)memset(&event, 0, sizeof(event));
     event.kind = AULA_SIP_EVENT_SESSION_TERMINATED;
     event.transport = dialog->peer;
-    event.reason_code = status_code == PJSIP_SC_REQUEST_TIMEOUT ?
+    event.reason_code = dialog->connection_lost != 0 ?
+        AULA_SIP_REASON_CONNECTION_LOST :
+        dialog->native_status_code == PJSIP_SC_REQUEST_TIMEOUT ?
         "session_timer_expired" : "native_session_terminated";
-    /* The sink retires and frees dialog synchronously. It must be the last
-     * operation involving this queue entry. */
-    return pjsip_emit_event(instance, dialog, &event);
+    /* The sink retires and frees the dialog. */
+    (void)pjsip_emit_event(instance, dialog, &event);
   }
-  return AULA_STATUS_OK;
 }
 
-static void pjsip_detach_dialog_binding(aula_pjsip_instance *instance,
-                                         aula_pjsip_dialog *dialog) {
-  if (instance == NULL || dialog == NULL || dialog->dialog == NULL ||
-      instance->callback_module.id < 0)
-    return;
-  /* A final response may synchronously retire the portable dialog while
-   * PJSIP still owns the transaction that delivered it. Clear the native
-   * callback binding before releasing the last session: later terminal
-   * callbacks then ignore the retired dialog instead of dereferencing it. */
-  (void)pjsip_dlg_set_mod_data(dialog->dialog, instance->callback_module.id, NULL);
-}
-
-/* Dialog usages run before PJSIP feeds a newly created UAS transaction its
- * first RX event. Sending a response synchronously from the usage callback
- * therefore re-enters a transaction that is still in NULL state. Queue the
- * already validated response and drain it after handle_events() returns, when
- * PJSIP has advanced the transaction to TRYING. */
-static aula_status pjsip_queue_pending_response(
-    aula_pjsip_instance *instance, aula_pjsip_dialog *dialog) {
-  if (instance == NULL || dialog == NULL || dialog->pending_response == NULL ||
-      dialog->pending_request_transaction == NULL)
-    return AULA_STATUS_INVALID_ARGUMENT;
-  if (dialog->pending_response_queued != 0)
-    return AULA_STATUS_STATE_ERROR;
-  dialog->pending_response_queued = 1;
-  dialog->pending_response_next = NULL;
-  if (instance->pending_response_tail == NULL)
-    instance->pending_response_head = dialog;
-  else
-    instance->pending_response_tail->pending_response_next = dialog;
-  instance->pending_response_tail = dialog;
-  return AULA_STATUS_OK;
-}
-
-static aula_status pjsip_create_queued_response(
-    aula_pjsip_instance *instance, aula_pjsip_dialog *dialog,
-    pjsip_transaction *transaction, pjsip_rx_data *rdata, int status_code,
-    const aula_sip_event *event_after_send) {
-  pj_status_t status;
-  if (instance == NULL || dialog == NULL || transaction == NULL || rdata == NULL ||
-      status_code < 200 || status_code > 699 || dialog->pending_response != NULL)
-    return AULA_STATUS_INVALID_ARGUMENT;
-  status = pjsip_dlg_create_response(dialog->dialog, rdata, status_code, NULL,
-                                     &dialog->pending_response);
-  if (status != PJ_SUCCESS) return pjsip_status(status);
-  dialog->pending_request_transaction = transaction;
-  if (event_after_send != NULL) {
-    dialog->pending_response_event = *event_after_send;
-    dialog->pending_response_has_event = 1;
-  }
-  return pjsip_queue_pending_response(instance, dialog);
-}
-
-static aula_status pjsip_replace_and_queue_pending_response(
-    aula_pjsip_instance *instance, aula_pjsip_dialog *dialog,
-    int status_code) {
-  pj_status_t status;
-  if (instance == NULL || dialog == NULL || dialog->pending_response == NULL ||
-      dialog->pending_request_transaction == NULL || status_code < 300 ||
-      status_code > 699)
-    return AULA_STATUS_INVALID_ARGUMENT;
-  status = pjsip_dlg_modify_response(dialog->dialog, dialog->pending_response,
-                                     status_code, NULL);
-  if (status != PJ_SUCCESS) return pjsip_status(status);
-  /* modify_response() adds a reference; the queue owns only the original. */
-  (void)pjsip_tx_data_dec_ref(dialog->pending_response);
-  return pjsip_queue_pending_response(instance, dialog);
-}
-
-static void pjsip_remove_pending_response(
-    aula_pjsip_instance *instance, aula_pjsip_dialog *dialog) {
-  aula_pjsip_dialog *previous = NULL;
-  aula_pjsip_dialog *cursor;
-  if (instance == NULL || dialog == NULL || dialog->pending_response_queued == 0)
-    return;
-  cursor = instance->pending_response_head;
-  while (cursor != NULL && cursor != dialog) {
-    previous = cursor;
-    cursor = cursor->pending_response_next;
-  }
-  if (cursor == NULL) {
-    dialog->pending_response_queued = 0;
-    dialog->pending_response_next = NULL;
-    return;
-  }
-  if (previous == NULL)
-    instance->pending_response_head = cursor->pending_response_next;
-  else
-    previous->pending_response_next = cursor->pending_response_next;
-  if (instance->pending_response_tail == cursor)
-    instance->pending_response_tail = previous;
-  cursor->pending_response_queued = 0;
-  cursor->pending_response_next = NULL;
-}
-
-static aula_status pjsip_drain_pending_responses(
-    aula_pjsip_instance *instance) {
-  while (instance != NULL && instance->pending_response_head != NULL) {
-    aula_pjsip_dialog *dialog = instance->pending_response_head;
-    pjsip_tx_data *response = dialog->pending_response;
-    pjsip_transaction *transaction = dialog->pending_request_transaction;
-    aula_sip_event event_after_send = dialog->pending_response_event;
-    int emit_event = dialog->pending_response_has_event;
-    int invite_response = dialog->pending_response_is_invite;
-    pj_status_t status;
-    pjsip_remove_pending_response(instance, dialog);
-    /* Detach every dialog-owned reference before a send, callback, or early
-     * return. Native disconnect may have queued terminal retirement and
-     * cleared invite while this response was waiting. */
-    dialog->pending_response = NULL;
-    dialog->pending_request_transaction = NULL;
-    dialog->pending_response_is_invite = 0;
-    dialog->pending_response_has_event = 0;
-    (void)memset(&dialog->pending_response_event, 0,
-                 sizeof(dialog->pending_response_event));
-    if (response == NULL || transaction == NULL) {
-      if (response != NULL) (void)pjsip_tx_data_dec_ref(response);
-      return AULA_STATUS_STATE_ERROR;
-    }
-    /* Both native response send paths consume the response reference. */
-    if (invite_response != 0) {
-      if (dialog->invite == NULL) {
-        (void)pjsip_tx_data_dec_ref(response);
-        continue;
-      }
-      status = pjsip_inv_send_msg(dialog->invite, response);
-    } else {
-      status = pjsip_dlg_send_response(dialog->dialog, transaction, response);
-    }
-    if (status != PJ_SUCCESS) return pjsip_status(status);
-    /* The sink may synchronously retire and free the native dialog. Keep this
-     * as the last operation involving it. */
-    if (emit_event != 0)
-      return pjsip_emit_event(instance, dialog, &event_after_send);
-  }
-  return AULA_STATUS_OK;
+static void pjsip_emit_transaction_failure(
+    aula_pjsip_instance *instance, aula_pjsip_dialog *dialog, void *handle,
+    aula_sip_method method, uint32_t cseq, aula_sip_event_kind kind,
+    const char *reason_code) {
+  aula_sip_event event;
+  (void)memset(&event, 0, sizeof(event));
+  event.kind = kind;
+  event.transaction.handle = handle;
+  event.transaction.role = AULA_SIP_TRANSACTION_ROLE_CLIENT;
+  event.transaction.method = method;
+  event.transaction.cseq_number = cseq;
+  event.transport = dialog->peer;
+  event.reason_code = reason_code;
+  (void)pjsip_emit_event(instance, dialog, &event);
 }

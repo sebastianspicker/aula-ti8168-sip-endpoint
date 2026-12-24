@@ -41,8 +41,8 @@ static int aula_sip_driver_vtable_has_lifecycle(const aula_sip_driver_vtable *vt
 
 static int aula_sip_driver_vtable_has_requests(const aula_sip_driver_vtable *vtable) {
   return vtable->send_ack != NULL && vtable->send_cancel != NULL &&
-         vtable->send_bye != NULL && vtable->start_reinvite != NULL &&
-         vtable->answer_reinvite != NULL && vtable->reject_reinvite != NULL;
+         vtable->send_bye != NULL && vtable->answer_reinvite != NULL &&
+         vtable->reject_reinvite != NULL;
 }
 
 static int aula_sip_driver_vtable_has_dialog_ops(const aula_sip_driver_vtable *vtable) {
@@ -152,13 +152,6 @@ aula_status aula_sip_driver_send_cancel(aula_sip_driver *driver, void *dialog, u
 aula_status aula_sip_driver_send_bye(aula_sip_driver *driver, void *dialog, uint32_t cseq) {
   if (!aula_sip_driver_is_operational(driver) || dialog == NULL) return AULA_STATUS_UNSUPPORTED;
   return driver->vtable->send_bye(driver->implementation_context, driver->instance, dialog, cseq);
-}
-
-aula_status aula_sip_driver_start_reinvite(aula_sip_driver *driver, void *dialog,
-                                              const aula_sip_reinvite_request *request) {
-  if (!aula_sip_driver_is_operational(driver) || dialog == NULL) return AULA_STATUS_UNSUPPORTED;
-  return driver->vtable->start_reinvite(driver->implementation_context, driver->instance,
-                                        dialog, request);
 }
 
 aula_status aula_sip_driver_answer_reinvite(aula_sip_driver *driver, void *dialog,

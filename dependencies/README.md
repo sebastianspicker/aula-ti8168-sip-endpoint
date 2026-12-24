@@ -38,7 +38,11 @@ dependencies/scripts/prepare-pjproject-signaling.sh /path/to/pjproject
 ```
 
 The preparer accepts only the exact pinned `pjlib/build/Makefile`, is
-idempotent, and verifies the patched result. This keeps PJSIP types and media
+idempotent, and verifies the patched result. It also writes the two options
+into `pjlib/include/pj/config_site.h` that keep PJSIP from listening for TCP and
+TLS connections. The daemon does not compile without them and refuses to start
+with a library that listens anyway. `make sipd-pjsip` rebuilds the host library
+by itself; build other existing libraries again from a clean tree. This keeps PJSIP types and media
 outside the owned adapter boundary and avoids adding a C++ runtime to the
 device payload.
 
@@ -63,7 +67,9 @@ The opt-in `make sipd-pjsip` developer lane runs
 in `dependency-lock.json`, refuses it unless the recorded SHA-256 matches,
 applies `prepare-pjproject-signaling.sh`, and builds a signaling-only host
 library set below `.work/`. It is a host convenience, not a release or ARM
-build input. `make console-fastcgi-host` runs `scripts/build-fastcgi-host.sh`
+build input. `make sipd-media-test` runs `scripts/build-media-host.sh`, which
+builds the locked libsrtp, FAAD2 and SpeexDSP archives the same way and then
+tests the daemon against them. `make console-fastcgi-host` runs `scripts/build-fastcgi-host.sh`
 to acquire and build FastCGI 2.4.7 the same way. `make emulator-ui` runs that
 script and `scripts/build-nginx-host.sh` to build nginx 1.31.4 for the local
 HTTPS console. Both helpers verify the locked archive digest and install only

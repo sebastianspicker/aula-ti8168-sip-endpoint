@@ -9,6 +9,7 @@ export type OemCredentialsStatus = { revision: number; credentials_present: bool
 export class ConsoleApi {
   private csrfToken: string | null = null
   onSessionEnded: (() => void) | null = null
+  onSessionRefreshed: ((role: Role) => void) | null = null
 
   async session(signal?: AbortSignal): Promise<ApiResult<Session>> {
     const result = await this.request<unknown>('/auth/session', { signal })
@@ -122,8 +123,24 @@ export class ConsoleApi {
         this.csrfToken = null
         this.onSessionEnded?.()
       }
+      if (init.auth !== false && (error as ApiError)?.code === 'CSRF_INVALID') throw await this.refreshSession(error as ApiError)
       throw error
     }
+  }
+
+  async renewSession() {
+    const { data } = await this.session()
+    this.onSessionRefreshed?.(data.role)
+  }
+
+  // Another tab signed in again. The action is not repeated; the user decides.
+  private async refreshSession(error: ApiError): Promise<ApiError> {
+    try {
+      await this.renewSession()
+    } catch {
+      return error
+    }
+    return { ...error, message: `${error.message}. The session was refreshed, try again.` }
   }
 
   private invalidResponse(message: string): ApiError {

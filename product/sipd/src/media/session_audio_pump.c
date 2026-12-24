@@ -20,6 +20,8 @@ static aula_status media_session_queue_audio_packet(aula_media_session *session)
   }
   if (status == AULA_STATUS_OK) {
     packet.header.sequence_number = session->audio_sequence_number++;
+    packet.header.marker = session->audio_talkspurt_starts != 0;
+    session->audio_talkspurt_starts = 0;
     (void)aula_platform_monotonic_now(&now_ns);
     status = aula_rtp_send_queue_enqueue(session->audio.queue, &packet, now_ns);
   }

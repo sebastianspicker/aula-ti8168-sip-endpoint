@@ -14,13 +14,18 @@ from campaign_types import LIVE_TARGET, PAYLOAD, ROOT, CampaignError
 from session import LiveSession
 
 
+def check_local_gates(run: Callable[..., Any]) -> None:
+    """Refuse to continue unless the local gate receipt still matches payload and source."""
+    run([sys.executable, str(ROOT / "tooling/live/gates.py"), "--check"], timeout=120.0)
+
+
 def preflight(
     session: LiveSession, evidence: PhaseEvidence, *, run: Callable[..., Any],
     local_topology: Callable[..., None], ssh_master: Callable[..., contextlib.AbstractContextManager[Any]],
     verify_identity: Callable[..., None], remote_baseline: Callable[..., dict[str, str]],
     payload_kib: Callable[[], int], ssh: Callable[..., bytes],
 ) -> None:
-    run([sys.executable, str(ROOT / "tooling/live/gates.py"), "--check"], timeout=120.0)
+    check_local_gates(run)
     local_topology(session, contact=True)
     with ssh_master(session) as (known, control):
         verify_identity(session, known, control)
@@ -43,8 +48,9 @@ def install(
     session: LiveSession, evidence: PhaseEvidence, *, verified_payload_digest: Callable[[], str],
     certificate: Callable[[LiveSession], tuple[Path, Path]], local_topology: Callable[..., None],
     ssh_master: Callable[..., contextlib.AbstractContextManager[Any]], verify_identity: Callable[..., None],
-    tar_transfer: Callable[..., None], ssh: Callable[..., bytes],
+    tar_transfer: Callable[..., None], ssh: Callable[..., bytes], run: Callable[..., Any],
 ) -> None:
+    check_local_gates(run)
     digest = verified_payload_digest()
     certificate_path, key = certificate(session)
     local_topology(session, contact=True)
@@ -78,14 +84,19 @@ def remove(
     remote_baseline: Callable[..., dict[str, str]], ssh: Callable[..., bytes],
     private_root: Callable[[LiveSession], Path],
 ) -> None:
-    candidates = sorted(private_root(session).glob("*-preflight.json"))
-    if not candidates:
-        raise CampaignError("pre-write baseline evidence is absent")
-    try:
-        baseline_document = json.loads(candidates[-1].read_bytes())
-        baseline = baseline_document["private_observations"]["baseline"]
-    except (OSError, ValueError, KeyError, TypeError) as error:
-        raise CampaignError("pre-write baseline evidence is malformed") from error
+    baseline = None
+    # A failed later preflight must not hide the last record that passed.
+    for candidate in sorted(private_root(session).glob("*-preflight.json"), reverse=True):
+        try:
+            document = json.loads(candidate.read_bytes())
+            checks = document["checks"]
+            if checks and all(value is True for value in checks.values()):
+                baseline = document["private_observations"]["baseline"]
+                break
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            continue
+    if baseline is None:
+        raise CampaignError("pre-write baseline evidence is absent or malformed")
     immutable_keys = (
         "mounts", "crontab", "passwd", "group", "shadow", "passwd_meta", "group_meta",
         "shadow_meta", "persistent_paths", "root_ssh",
@@ -99,7 +110,9 @@ def remove(
         verify_identity(session, known, control)
         before = remote_baseline(session, known, control)
         ssh(session, known, control, "set -eu; /var/lib/cbox/aula-ti8168-sip-endpoint/live-start.sh stop; "
-            "/var/lib/cbox/aula-ti8168-sip-endpoint/live-start.sh disable-autostart; "
+            "marker=/var/lib/cbox/aula-ti8168-sip-endpoint/autostart-enabled; "
+            "if [ -e \"$marker\" ] || [ -L \"$marker\" ]; then "
+            "/var/lib/cbox/aula-ti8168-sip-endpoint/live-start.sh disable-autostart; fi; "
             "sh /var/lib/cbox/aula-ti8168-sip-endpoint/live-remove.sh --purge-owned-state --purge-device-state", capture=False, timeout=300.0)
         after = remote_baseline(session, known, control)
     restored = all(baseline.get(key) == after[key] for key in immutable_keys) and after["profile"] == "absent"

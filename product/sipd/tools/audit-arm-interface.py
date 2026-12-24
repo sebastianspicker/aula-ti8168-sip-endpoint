@@ -16,7 +16,7 @@ from pathlib import Path
 
 PROJECT = Path(__file__).resolve().parents[1]
 EVIDENCE_ROOT = PROJECT.parents[1] / "evidence"
-SOURCE_SUFFIXES = {".c", ".h"}
+SOURCE_SUFFIXES = {".c", ".h", ".inc"}
 
 
 def die(message: str) -> None:

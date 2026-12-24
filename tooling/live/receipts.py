@@ -15,6 +15,13 @@ import os
 from pathlib import Path
 from typing import Any
 
+BUILD_SCHEMA = "aula-ti8168-sip-endpoint-live-build-receipt-v2"
+BUILD_FIELDS = {
+    "schema", "artifacts", "host_tools", "input_manifest_sha256", "node_modules", "source_sha256",
+}
+# The cross tools are bound by the reviewed input manifest.
+BUILD_TOOLS = ("cmake", "make", "node", "python3")
+
 
 def digest(path: Path) -> str:
     value = hashlib.sha256()
@@ -26,6 +33,28 @@ def digest(path: Path) -> str:
 
 def is_sha256(value: Any) -> bool:
     return isinstance(value, str) and len(value) == 64 and all(character in "0123456789abcdef" for character in value)
+
+
+def require_build_receipt(value: Any, *, error: type[BaseException], context: str) -> None:
+    """Check everything in a build receipt except its artifacts and source digest."""
+    if isinstance(value, dict) and value.get("schema") == "aula-ti8168-sip-endpoint-live-build-receipt-v1":
+        raise error(f"{context} has the older format without build tools; run make live-build again")
+    if not isinstance(value, dict) or set(value) != BUILD_FIELDS or value["schema"] != BUILD_SCHEMA:
+        raise error(f"{context} schema is inexact")
+    if not is_sha256(value["input_manifest_sha256"]):
+        raise error(f"{context} input-manifest digest is malformed")
+    tools = value["host_tools"]
+    if not isinstance(tools, dict) or set(tools) != set(BUILD_TOOLS) or not all(
+        isinstance(tool, dict) and set(tool) == {"path", "sha256", "version"}
+        and isinstance(tool["path"], str) and Path(tool["path"]).is_absolute()
+        and is_sha256(tool["sha256"]) and isinstance(tool["version"], str) and tool["version"]
+        for tool in tools.values()
+    ):
+        raise error(f"{context} host tools are malformed")
+    modules = value["node_modules"]
+    if (not isinstance(modules, dict) or set(modules) != {"files", "sha256"}
+            or type(modules["files"]) is not int or modules["files"] < 1 or not is_sha256(modules["sha256"])):
+        raise error(f"{context} node_modules digest is malformed")
 
 
 def exact_json(raw: bytes, *, error: type[BaseException] = ValueError, context: str = "JSON") -> Any:

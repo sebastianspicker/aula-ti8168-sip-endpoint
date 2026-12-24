@@ -19,55 +19,80 @@
 #include <stdio.h>
 #include <stdlib.h>
 
+#if !PJSIP_TCP_TRANSPORT_DONT_CREATE_LISTENER || \
+    !PJSIP_TLS_TRANSPORT_DONT_CREATE_LISTENER
+#error "pjproject may not listen: run make sipd-pjsip, or prepare-pjproject-signaling.sh and a build from a clean tree"
+#endif
+
 #define AULA_PJSIP_KEEP_ALIVE_INTERVAL_SECONDS 90L
 #define AULA_PJSIP_SESSION_TIMER_MIN_SECONDS 90U
 #define AULA_PJSIP_SESSION_TIMER_EXPIRES_SECONDS 180U
 #define AULA_PJSIP_DIALOG_KEY_BYTES 256U
+#define AULA_PJSIP_HOST_BYTES 256U
+
+/* A challenge and a re-INVITE exist only while PJSIP waits in the callback that
+ * reports them, so both live on that callback's stack. */
+typedef struct aula_pjsip_challenge {
+  pjsip_auth_clt_sess *session;
+  void *token;
+  const pjsip_auth_clt_async_on_chal_param *parameters;
+  int answered;
+} aula_pjsip_challenge;
+
+typedef struct aula_pjsip_reinvite {
+  pjsip_rx_data *rdata;
+  pjsip_transaction *transaction;
+  int answered;
+} aula_pjsip_reinvite;
+
+/* A host that has already been resolved to the peer of this call. */
+typedef struct aula_pjsip_verified_host {
+  char host[AULA_PJSIP_HOST_BYTES];
+  uint16_t port;
+  aula_transport transport;
+} aula_pjsip_verified_host;
 
 typedef struct aula_pjsip_dialog {
+  char target_uri[AULA_SIP_MAX_URI_BYTES];
+  uint8_t offer[AULA_SIPD_MAX_SDP_BYTES];
+  size_t offer_length;
+  aula_sip_transport_info peer;
+  /* The PJSIP side, which the TCP fallback replaces as a whole. */
   pjsip_dialog *dialog;
   pjsip_inv_session *invite;
   pjsip_transport *transport;
-  aula_sip_transport_info peer;
-  pjsip_tx_data *pending_response;
-  pjsip_transaction *pending_request_transaction;
-  pjsip_rx_data *pending_invite_request;
-  int pending_response_is_invite;
-  struct aula_pjsip_dialog *pending_response_next;
-  int pending_response_queued;
-  int pending_response_has_event;
-  aula_sip_event pending_response_event;
-  pjsip_rx_data *pending_challenge;
-  pjsip_tx_data *last_request;
-  aula_sip_transport_info fallback_peer;
   int session_retained;
   int closing;
+  int bye_sent;
+  int sending;
+  int heard_from_peer;
+  int connection_lost;
   int guard_tracked;
-  unsigned int info_diagnostic_count;
   char guard_call_id[AULA_PJSIP_DIALOG_KEY_BYTES];
   char guard_local_tag[AULA_PJSIP_DIALOG_KEY_BYTES];
   struct aula_pjsip_dialog *guard_next;
+  aula_pjsip_verified_host verified_target;
+  aula_pjsip_verified_host verified_route;
+  /* 0 when no fallback is due any more. */
+  uint64_t fallback_at_ns;
   struct aula_pjsip_dialog *terminal_next;
   int terminal_queued;
   int native_status_code;
-  unsigned fallback_attempts;
-  int fallback_pending;
-  struct aula_pjsip_dialog *fallback_next;
+  /* PJSIP numbers its own requests, too, so its CSeq can be ahead of the one
+   * that the adapter counts. */
   uint32_t initial_invite_cseq;
+  uint32_t initial_invite_number;
   uint32_t portable_request_cseq;
+  uint32_t portable_request_number;
   aula_sip_method portable_request_method;
   int portable_request_tracked;
-  uint8_t initial_offer[AULA_SIPD_MAX_SDP_BYTES];
-  size_t initial_offer_length;
-  aula_sip_method last_request_method;
-  uint8_t event_sdp[AULA_SIPD_MAX_SDP_BYTES];
-  size_t event_sdp_length;
-  char realm[AULA_PJSIP_DIGEST_FIELD_BYTES];
-  char nonce[AULA_PJSIP_DIGEST_FIELD_BYTES];
-  char opaque[AULA_PJSIP_DIGEST_FIELD_BYTES];
-  char algorithm[AULA_PJSIP_DIGEST_FIELD_BYTES];
-  char qop[AULA_PJSIP_DIGEST_FIELD_BYTES];
-  aula_sip_digest_challenge challenge;
+  uint32_t signed_refresh_cseq;
+  char digest_realm[AULA_PJSIP_DIGEST_FIELD_BYTES];
+  int digest_proxy;
+  aula_pjsip_challenge *challenge;
+  aula_pjsip_reinvite *reinvite;
+  const pjsip_transaction *accepted_request;
+  unsigned int info_diagnostic_count;
 } aula_pjsip_dialog;
 
 typedef struct aula_pjsip_media_watch aula_pjsip_media_watch;
@@ -75,14 +100,18 @@ typedef struct aula_pjsip_media_watch aula_pjsip_media_watch;
 typedef struct aula_pjsip_instance {
   aula_sip_driver_event_sink sink;
   void *sink_context;
+  /* Owned by the adapter, which updates it when the operator changes the
+   * profile. */
+  const aula_sip_endpoint_config *configuration;
   pj_caching_pool caching_pool;
   pj_pool_t *pool;
   pjsip_endpoint *endpoint;
   pjsip_regc *registration;
-  aula_sip_credential_provider registration_credential_provider;
-  void *registration_credential_context;
+  pjsip_transport *registration_transport;
+  uint64_t registration_retry_ns;
+  uint64_t registration_expires_ns;
+  uint32_t registration_failures;
   uint32_t registration_digest_attempts;
-  uint32_t registration_digest_limit;
   int registration_status_code;
   int registration_active;
   unsigned registration_expiration;
@@ -100,13 +129,9 @@ typedef struct aula_pjsip_instance {
 #endif
   int caching_pool_initialized;
   int pj_initialized;
-  aula_zoom_profile profile;
   aula_sip_crc_route crc_route;
   int allow_tcp_fallback;
   aula_pjsip_dialog *guard_head;
-  aula_pjsip_dialog *fallback_head;
-  aula_pjsip_dialog *pending_response_head;
-  aula_pjsip_dialog *pending_response_tail;
   aula_pjsip_dialog *terminal_head;
   aula_pjsip_dialog *terminal_tail;
   aula_pjsip_media_watch *media_watches;
@@ -120,7 +145,6 @@ static aula_status pjsip_emit_event(aula_pjsip_instance *instance,
                                      aula_pjsip_dialog *dialog,
                                      aula_sip_event *event);
 static pj_bool_t pjsip_on_rx_guard(pjsip_rx_data *rdata);
-static pj_bool_t pjsip_on_rx_response(pjsip_rx_data *rdata);
 static pj_status_t pjsip_on_tx_request(pjsip_tx_data *request);
 static void pjsip_on_tsx_state(pjsip_transaction *transaction,
                                pjsip_event *event);
@@ -140,9 +164,14 @@ static void pjsip_terminate_invite_session(aula_pjsip_dialog *dialog,
 #include "pjsip_callbacks_queues.inc"
 
 static pj_bool_t pjsip_on_rx_request(pjsip_rx_data *rdata);
-static int pjsip_schedule_tcp_fallback(aula_pjsip_instance *instance,
-                                       aula_pjsip_dialog *dialog,
-                                       pjsip_transaction *transaction);
+
+/* The call that a PJSIP dialog belongs to, or NULL once it has been given up. */
+static aula_pjsip_dialog *pjsip_bound_dialog(const aula_pjsip_instance *instance,
+                                             const pjsip_dialog *native) {
+  return instance == NULL || native == NULL ||
+                 instance->callback_module.id < 0 ? NULL :
+      (aula_pjsip_dialog *)native->mod_data[instance->callback_module.id];
+}
 
 static aula_sip_method pjsip_method_from_native(const pjsip_method *method) {
   if (method == NULL) return AULA_SIP_METHOD_INVITE;
@@ -154,10 +183,10 @@ static aula_sip_method pjsip_method_from_native(const pjsip_method *method) {
 
 static aula_sip_method pjsip_response_method(
     const aula_pjsip_dialog *dialog, const pjsip_cseq_hdr *cseq) {
-  if (cseq != NULL && cseq->method.id == PJSIP_INVITE_METHOD && dialog != NULL)
-    return dialog->last_request_method;
-  return cseq == NULL ? AULA_SIP_METHOD_INVITE :
-         pjsip_method_from_native(&cseq->method);
+  if (cseq->method.id == PJSIP_INVITE_METHOD &&
+      (uint32_t)cseq->cseq != dialog->initial_invite_cseq)
+    return AULA_SIP_METHOD_REINVITE;
+  return pjsip_method_from_native(&cseq->method);
 }
 
 static int pjsip_native_method_matches_portable(
@@ -168,18 +197,20 @@ static int pjsip_native_method_matches_portable(
   return pjsip_method_from_native(native) == portable;
 }
 
-static int pjsip_response_is_portable(
+/* The adapter's number of the request that is answered, or 0 for one that
+ * belongs to PJSIP. */
+static uint32_t pjsip_portable_number(
     const aula_pjsip_dialog *dialog, const pjsip_cseq_hdr *cseq) {
-  if (dialog == NULL || cseq == NULL || cseq->cseq <= 0) return 0;
+  if (dialog == NULL || cseq == NULL || cseq->cseq <= 0) return 0U;
   if (dialog->portable_request_tracked != 0 &&
       (uint32_t)cseq->cseq == dialog->portable_request_cseq &&
       pjsip_native_method_matches_portable(
           &cseq->method, dialog->portable_request_method))
-    return 1;
-  /* CANCEL also completes the original INVITE transaction with 487. */
-  return dialog->portable_request_method == AULA_SIP_METHOD_CANCEL &&
-      cseq->method.id == PJSIP_INVITE_METHOD &&
-      (uint32_t)cseq->cseq == dialog->initial_invite_cseq;
+    return dialog->portable_request_number;
+  /* The INVITE still gets its own answer after our CANCEL. */
+  return cseq->method.id == PJSIP_INVITE_METHOD &&
+      (uint32_t)cseq->cseq == dialog->initial_invite_cseq ?
+      dialog->initial_invite_number : 0U;
 }
 
 static int pjsip_transaction_is_portable(
@@ -189,23 +220,16 @@ static int pjsip_transaction_is_portable(
   (void)memset(&synthetic, 0, sizeof(synthetic));
   synthetic.cseq = transaction->cseq;
   synthetic.method = transaction->method;
-  return pjsip_response_is_portable(dialog, &synthetic);
+  return pjsip_portable_number(dialog, &synthetic) != 0U;
 }
 
-static int pjsip_track_portable_request(aula_pjsip_dialog *dialog,
-                                        const pjsip_tx_data *request,
-                                        aula_sip_method method) {
-  pjsip_cseq_hdr *cseq;
-  if (dialog == NULL || request == NULL || request->msg == NULL) return 0;
-  cseq = (pjsip_cseq_hdr *)
-      pjsip_msg_find_hdr(request->msg, PJSIP_H_CSEQ, NULL);
-  if (cseq == NULL || cseq->cseq <= 0 ||
-      !pjsip_native_method_matches_portable(&cseq->method, method))
-    return 0;
-  dialog->portable_request_cseq = (uint32_t)cseq->cseq;
+static void pjsip_track_portable_request(aula_pjsip_dialog *dialog,
+                                         uint32_t cseq, uint32_t number,
+                                         aula_sip_method method) {
+  dialog->portable_request_cseq = cseq;
+  dialog->portable_request_number = number;
   dialog->portable_request_method = method;
   dialog->portable_request_tracked = 1;
-  return 1;
 }
 
 static int pjsip_copy_text(char *destination, size_t capacity, pj_str_t text) {
@@ -216,27 +240,14 @@ static int pjsip_copy_text(char *destination, size_t capacity, pj_str_t text) {
   return 1;
 }
 
-static int pjsip_is_sdp_body(const pjsip_msg_body *body) {
-  return body != NULL && body->data != NULL && body->len != 0U &&
-      body->len <= AULA_SIPD_MAX_SDP_BYTES &&
-      pj_stricmp2(&body->content_type.type, "application") == 0 &&
-      pj_stricmp2(&body->content_type.subtype, "sdp") == 0;
-}
-
-static aula_status pjsip_copy_sdp(aula_pjsip_dialog *dialog,
-                                   const pjsip_msg_body *body,
-                                   aula_bytes *out_sdp) {
-  if (dialog == NULL || out_sdp == NULL) return AULA_STATUS_INVALID_ARGUMENT;
-  dialog->event_sdp_length = 0U;
-  out_sdp->data = NULL;
-  out_sdp->length = 0U;
-  if (body == NULL) return AULA_STATUS_OK;
-  if (!pjsip_is_sdp_body(body)) return AULA_STATUS_INVALID_DATA;
-  (void)memcpy(dialog->event_sdp, body->data, body->len);
-  dialog->event_sdp_length = body->len;
-  out_sdp->data = dialog->event_sdp;
-  out_sdp->length = dialog->event_sdp_length;
-  return AULA_STATUS_OK;
+/* Empty when the message carries no session description. PJSIP also finds one
+ * inside a multipart body. The bytes belong to the received message. */
+static aula_bytes pjsip_received_sdp(pjsip_rx_data *rdata) {
+  const pjsip_rdata_sdp_info *info = pjsip_rdata_get_sdp_info(rdata);
+  if (info == NULL || info->body.ptr == NULL || info->body.slen <= 0 ||
+      (size_t)info->body.slen > AULA_SIPD_MAX_SDP_BYTES)
+    return (aula_bytes){NULL, 0U};
+  return (aula_bytes){(const uint8_t *)info->body.ptr, (size_t)info->body.slen};
 }
 
 static aula_status pjsip_transport_from_rdata(
@@ -265,14 +276,12 @@ static aula_status pjsip_transport_from_rdata(
 
 static void pjsip_fill_transaction(aula_sip_transaction_identity *transaction,
                                    void *handle, aula_sip_transaction_role role,
-                                   aula_sip_method method,
-                                   const pjsip_cseq_hdr *cseq) {
+                                   aula_sip_method method, uint32_t cseq) {
   (void)memset(transaction, 0, sizeof(*transaction));
   transaction->handle = handle;
   transaction->role = role;
   transaction->method = method;
-  transaction->cseq_number = cseq == NULL || cseq->cseq <= 0 ? 0U :
-      (uint32_t)cseq->cseq;
+  transaction->cseq_number = cseq;
 }
 
 static aula_status pjsip_emit_event(aula_pjsip_instance *instance,
@@ -296,36 +305,21 @@ static void pjsip_wipe(void *memory, size_t length) {
   while (length-- > 0U) *cursor++ = 0U;
 }
 
-static void pjsip_unregister_instance(aula_pjsip_instance *instance) {
-  pjsip_tx_data *request = NULL;
-  pj_time_val timeout = {0, 25};
-  unsigned attempt;
-  if (instance == NULL || instance->endpoint == NULL ||
-      instance->registration == NULL || instance->registration_active == 0)
-    return;
-  if (pjsip_regc_unregister(instance->registration, &request) != PJ_SUCCESS ||
-      request == NULL ||
-      pjsip_regc_send(instance->registration, request) != PJ_SUCCESS)
-    return;
-  /* Orderly shutdown gives only this contact a bounded opportunity to expire.
-   * Failure never prevents local teardown and unregister_all is never used. */
-  for (attempt = 0U; attempt < 12U && instance->registration_active != 0;
-       ++attempt)
-    (void)pjsip_endpt_handle_events(instance->endpoint, &timeout);
-}
+static void pjsip_unregister(aula_pjsip_instance *instance);
+static void pjsip_drop_registration(aula_pjsip_instance *instance);
 
 static void pjsip_release_instance(aula_pjsip_instance *instance) {
   if (instance == NULL) return;
   pjsip_media_readiness_cancel_instance(instance);
-  if (pjsip_callback_instance == instance) pjsip_callback_instance = NULL;
   if (pjsip_active_instance == instance) pjsip_active_instance = NULL;
-  pjsip_unregister_instance(instance);
+  pjsip_unregister(instance);
+  pjsip_drop_registration(instance);
+  if (pjsip_callback_instance == instance) pjsip_callback_instance = NULL;
   if (instance->endpoint != NULL && instance->receive_guard_module.id >= 0)
     (void)pjsip_endpt_unregister_module(instance->endpoint,
                                         &instance->receive_guard_module);
   if (instance->endpoint != NULL && instance->callback_module.id >= 0)
     (void)pjsip_endpt_unregister_module(instance->endpoint, &instance->callback_module);
-  if (instance->registration != NULL) pjsip_regc_destroy(instance->registration);
   if (instance->endpoint != NULL) pjsip_endpt_destroy(instance->endpoint);
   if (instance->pool != NULL) pj_pool_release(instance->pool);
   if (instance->caching_pool_initialized != 0)
@@ -337,6 +331,9 @@ static void pjsip_release_instance(aula_pjsip_instance *instance) {
 
 static aula_status pjsip_initialize_stack(aula_pjsip_instance *instance) {
   pj_status_t status;
+  /* PJSIP's own log would show peer addresses, dialled numbers and complete
+   * messages, for every packet that anybody sends. */
+  pj_log_set_level(0);
   status = pj_init();
   if (status != PJ_SUCCESS) return pjsip_status(status);
   instance->pj_initialized = 1;
@@ -382,7 +379,6 @@ static aula_status pjsip_initialize_stack(aula_pjsip_instance *instance) {
   instance->callback_module.name = pj_str("aula-pjsip");
   instance->callback_module.priority = PJSIP_MOD_PRIORITY_APPLICATION;
   instance->callback_module.on_rx_request = &pjsip_on_rx_request;
-  instance->callback_module.on_rx_response = &pjsip_on_rx_response;
   instance->callback_module.on_tx_request = &pjsip_on_tx_request;
   instance->callback_module.on_tsx_state = &pjsip_on_tsx_state;
   status = pjsip_endpt_register_module(instance->endpoint, &instance->callback_module);
@@ -405,6 +401,16 @@ static aula_status pjsip_initialize_stack(aula_pjsip_instance *instance) {
   }
   pjsip_callback_instance = instance;
   return pjsip_status(status);
+}
+
+/* A library that was built with other options than its headers say would accept
+ * connections from everyone. */
+static aula_status pjsip_require_no_listener(pj_status_t status,
+                                             const pjsip_tpfactory *factory) {
+  if (status != PJ_SUCCESS) return pjsip_status(status);
+  if (pj_sockaddr_get_port(&factory->local_addr) == 0U) return AULA_STATUS_OK;
+  aula_log_diagnostic(AULA_LOG_ERROR, "sip-stage=unexpected-listener");
+  return AULA_STATUS_CONFIGURATION_ERROR;
 }
 
 static aula_status pjsip_start_transports(
@@ -451,47 +457,34 @@ static aula_status pjsip_start_transports(
     tls.timeout.msec = (long)(endpoint->transaction_timeout_ms % 1000U);
     status = pjsip_tls_transport_start(instance->endpoint, &tls, local, NULL, 1U,
                                        &instance->tls_factory);
-    return pjsip_status(status);
+    return pjsip_require_no_listener(status, instance->tls_factory);
 #else
     (void)settings;
     return AULA_STATUS_UNSUPPORTED;
 #endif
   }
-  /* Bind one ephemeral local listener for each cleartext transport. The
-   * selected peer transport still controls every outbound acquire; both
-   * factories are needed to receive an in-dialog request on either lab path. */
+  /* The UDP socket also receives. TCP and TLS only open connections: requests
+   * of the peer come through the connection of the call. */
   status = pjsip_udp_transport_start(instance->endpoint, local, NULL, 1U,
                                      &instance->udp_transport);
   if (status != PJ_SUCCESS) return pjsip_status(status);
   status = pjsip_tcp_transport_start(instance->endpoint, local, 1U,
                                      &instance->tcp_factory);
-  return pjsip_status(status);
+  return pjsip_require_no_listener(status, instance->tcp_factory);
 }
 
-static aula_status pjsip_register_proxy(aula_pjsip_instance *instance,
-                                         const aula_pjsip_context *settings,
-                                         const aula_sip_endpoint_config *endpoint);
-
-static aula_status pjsip_attach_sdp(pjsip_tx_data *request, aula_bytes sdp) {
-  pj_str_t type = pj_str("application");
-  pj_str_t subtype = pj_str("sdp");
-  pj_str_t text;
-  if (request == NULL || sdp.data == NULL || sdp.length == 0U ||
-      sdp.length > AULA_SIPD_MAX_SDP_BYTES) return AULA_STATUS_INVALID_ARGUMENT;
-  text.ptr = (char *)sdp.data;
-  text.slen = (pj_ssize_t)sdp.length;
-  request->msg->body = pjsip_msg_body_create(request->pool, &type, &subtype, &text);
-  return request->msg->body == NULL ? AULA_STATUS_INTERNAL_ERROR : AULA_STATUS_OK;
-}
-
-static void pjsip_clear_pending_response(aula_pjsip_dialog *dialog) {
-  if (dialog == NULL) return;
-  if (dialog->pending_response != NULL)
-    (void)pjsip_tx_data_dec_ref(dialog->pending_response);
-  if (dialog->pending_invite_request != NULL)
-    (void)pjsip_rx_data_free_cloned(dialog->pending_invite_request);
-  dialog->pending_response = NULL;
-  dialog->pending_request_transaction = NULL;
-  dialog->pending_invite_request = NULL;
-  dialog->pending_response_is_invite = 0;
+static aula_status pjsip_parse_local_sdp(aula_pjsip_dialog *dialog,
+                                         aula_bytes sdp,
+                                         pjmedia_sdp_session **out_sdp) {
+  /* PJSIP keeps pointers into the text, so it lives as long as the dialog. */
+  char *text;
+  if (sdp.data == NULL || sdp.length == 0U ||
+      sdp.length > AULA_SIPD_MAX_SDP_BYTES)
+    return AULA_STATUS_INVALID_ARGUMENT;
+  text = (char *)pj_pool_alloc(dialog->dialog->pool, sdp.length + 1U);
+  if (text == NULL) return AULA_STATUS_INTERNAL_ERROR;
+  (void)memcpy(text, sdp.data, sdp.length);
+  text[sdp.length] = '\0';
+  return pjsip_status(pjmedia_sdp_parse(dialog->dialog->pool, text,
+                                        (pj_size_t)sdp.length, out_sdp));
 }

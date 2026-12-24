@@ -42,6 +42,7 @@ DESC = 0x80030000
 BUFFER = 0x80020000
 FRAME = MAC + bytes.fromhex("0200000000010800") + bytes(range(50))
 HOST_ERROR = 1 << 1
+MISC_IRQ = 1 << (43 - 32)
 
 
 def desc(
@@ -194,6 +195,17 @@ def expect_tx_error(qtest: socket.socket, network: socket.socket, label: str) ->
     no_frame(network)
 
 
+def probe_error_irq(qtest: socket.socket, network: socket.socket) -> None:
+    reset(qtest)
+    desc(qtest, DESC, 0, 0, 64, SOP | EOP | OWNER | 64)
+    expect_tx_error(qtest, network, "TX host error for the interrupt mask")
+    expect(qtest, INTC_PENDING1, 0, "masked host error stays off IRQ43", MISC_IRQ)
+    writel(qtest, REGS + 0xB8, HOST_ERROR)
+    expect(qtest, INTC_PENDING1, MISC_IRQ, "unmasked host error raises IRQ43", MISC_IRQ)
+    writel(qtest, REGS + 0xBC, HOST_ERROR)
+    expect(qtest, INTC_PENDING1, 0, "host error mask clear lowers IRQ43", MISC_IRQ)
+
+
 def probe_descriptor_limit(qtest: socket.socket, network: socket.socket) -> None:
     reset(qtest)
     for index, byte in enumerate(FRAME):
@@ -324,6 +336,12 @@ def probe_invalid(qtest: socket.socket, network: socket.socket) -> None:
     expect(qtest, DESC + 12, OWNER, "short RX queue keeps ownership")
     if read_bytes(qtest, BUFFER, 96) != b"G" * 96:
         raise RuntimeError("short RX queue published clipped packet bytes")
+    # A frame that fits must arrive: the queue was live and the first one filtered.
+    fitting = FRAME[:32]
+    network.sendall(struct.pack("!I", len(fitting)) + fitting)
+    wait_register(qtest, REGS + 0x660, DESC, "RX delivery after a filtered packet")
+    if read_bytes(qtest, BUFFER, 96) != fitting + b"G" * 64:
+        raise RuntimeError("frame after RX shortage has wrong bytes")
 
 
 def probe_alias(qemu: Path) -> None:
@@ -352,6 +370,7 @@ def main() -> int:
         probe_rx(qtest, network)
         probe_descriptor_limit(qtest, network)
         probe_invalid(qtest, network)
+        probe_error_irq(qtest, network)
     probe_alias(qemu)
     print(
         "CPDMA packet chains, bounded malformed queues, nonclipping RX and opt-in legacy DMA alias passed."

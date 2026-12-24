@@ -1,7 +1,7 @@
+#include "aula_sipd/log.h"
 #include "sdp_internal.h"
 
 #include <inttypes.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -162,8 +162,8 @@ static void aula_sdp_diag_parse_words(char *value,
 }
 
 static void aula_sdp_diag_log(const aula_sdp_crypto_diagnostic *summary) {
-  (void)fprintf(stderr,
-      "aula-sipd: sdp-crypto index=%u media=%d profile=%d suite=%d words=%u tag_numeric=%d tag_valid=%d tag=%u prior_crypto_present=%d srtp_compiled=%d inline_prefix=%d key_encoded_length=%u lifetime_present=%d lifetime_valid=%d lifetime=%" PRIu64 " exponent_valid=%d exponent=%" PRIu64 " mki_present=%d mki_length_valid=%d mki_length=%u session_flags=%u\n",
+  aula_log_diagnostic(AULA_LOG_INFO,
+      "sdp-crypto index=%u media=%d profile=%d suite=%d words=%u tag_numeric=%d tag_valid=%d tag=%u prior_crypto_present=%d srtp_compiled=%d inline_prefix=%d key_encoded_length=%u lifetime_present=%d lifetime_valid=%d lifetime=%" PRIu64 " exponent_valid=%d exponent=%" PRIu64 " mki_present=%d mki_length_valid=%d mki_length=%u session_flags=%u",
       summary->index, summary->media, summary->profile, summary->suite,
       summary->word_count, summary->tag_numeric, summary->tag_valid,
       summary->tag, summary->prior_crypto_present,
@@ -232,7 +232,6 @@ void aula_sdp_log_crypto_diagnostics(aula_bytes input, aula_status status) {
       aula_sdp_diag_crypto(line + 9U, ++crypto_index, media, profile, &crypto_count);
     line = next;
   }
-  (void)fflush(stderr);
   aula_sdp_secure_zero(copy, input.length + 1U);
   free(copy);
 }

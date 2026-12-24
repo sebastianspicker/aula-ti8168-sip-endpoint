@@ -122,6 +122,57 @@ def tree_receipt(path: Path) -> dict[str, Any]:
     return {"path": str(path.resolve()), "files": _tree_digests(path, "UI build output")}
 
 
+def node_modules_receipt(path: Path) -> dict[str, Any]:
+    """One digest over every file and link of the UI packages.
+
+    The UI build itself writes below these three names, so they are left out.
+    """
+    def unreadable(error: OSError) -> None:
+        if error.filename != str(path):  # an absent root is reported below
+            raise BuildError("node_modules contains a folder that cannot be listed") from error
+
+    value = hashlib.sha256()
+    count = 0
+    for folder, folders, files in os.walk(path, onerror=unreadable):
+        here = Path(folder)
+        if here == path:
+            folders[:] = [name for name in folders if name not in {".tmp", ".vite", ".vite-temp"}]
+        folders.sort()
+        links = [name for name in folders if (here / name).is_symlink()]
+        for name in sorted([*files, *links]):
+            entry = here / name
+            mode = entry.lstat().st_mode
+            if stat.S_ISLNK(mode):
+                kind, content = "link", os.readlink(entry)
+            elif stat.S_ISREG(mode):
+                kind, content = "program" if mode & 0o100 else "file", digest(entry)
+            else:
+                raise BuildError("node_modules contains a special file")
+            value.update(f"{kind}\0{entry.relative_to(path).as_posix()}\0{content}\n".encode())
+            count += 1
+    if count == 0:
+        raise BuildError("node_modules is absent or empty")
+    return {"files": count, "sha256": value.hexdigest()}
+
+
+def host_tools_receipt(toolchain: dict[str, Any], environment: dict[str, str]) -> dict[str, dict[str, str]]:
+    """The tools that the build finds on its search path, with what they call themselves."""
+    tools: dict[str, dict[str, str]] = {}
+    for name in receipts.BUILD_TOOLS:
+        reviewed = toolchain["node"]["path"] if name == "node" and "node" in toolchain else None
+        selected = reviewed or shutil.which(name, path=environment["PATH"])
+        if selected is None:
+            raise BuildError(f"required build tool is unavailable: {name}")
+        path = Path(selected).resolve()
+        result = subprocess.run([str(path), "--version"], env=environment, check=False,
+                                stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace")
+        lines = result.stdout.splitlines()
+        if result.returncode != 0 or not lines or not lines[0].strip():
+            raise BuildError(f"build tool does not name its version: {name}")
+        tools[name] = {"path": str(path), "sha256": digest(path), "version": lines[0].strip()[:200]}
+    return tools
+
+
 def exact_file(value: Any, label: str) -> Path:
     if not isinstance(value, dict) or set(value) != {"path", "sha256"}:
         raise BuildError(f"{label} must contain exact path and sha256 fields")
@@ -334,8 +385,11 @@ def _build_artifacts(
     # UI assets are rebuilt locally without dependency acquisition.
     ui_environment = dict(environment, AULA_CONSOLE_REQUIRE_READY='1')
     if 'node' in toolchain:
-        node = Path(toolchain['node']['path']).resolve()
-        ui_environment['PATH'] = str(node.parent) + os.pathsep + environment.get('PATH', '/usr/bin:/bin')
+        # Only Node itself goes in front, not the other tools beside it.
+        programs = build / "ui-programs"
+        programs.mkdir(mode=0o700)
+        (programs / "node").symlink_to(Path(toolchain['node']['path']).resolve())
+        ui_environment['PATH'] = str(programs) + os.pathsep + environment.get('PATH', '/usr/bin:/bin')
     run(["/usr/bin/make", "-C", str(ROOT / "product/console"), "ui-build"], ui_environment)
     artifacts = {
         "sipd": build / "sipd/aula-sipd",
@@ -372,6 +426,9 @@ def main() -> int:
     toolchain, cross_prefix = _validate_toolchain(document)
     sysroot, nginx_source, reference, environment = _validate_inputs(document, cross_prefix)
     initial_source = source_digest()
+    modules = WORK / "cache/console-project/node_modules"
+    initial_tools = host_tools_receipt(toolchain, environment)
+    initial_modules = node_modules_receipt(modules)
     build, ui_dist = _prepare_build_directories()
     staged_nginx_source = _stage_nginx_source(nginx_source, build)
     _verify_source_digest(initial_source)
@@ -383,15 +440,21 @@ def main() -> int:
     _validate_toolchain(document)
     _validate_inputs(document, cross_prefix)
     _verify_source_digest(initial_source)
+    if host_tools_receipt(toolchain, environment) != initial_tools:
+        raise BuildError("a build tool changed during live build")
+    if node_modules_receipt(modules) != initial_modules:
+        raise BuildError("node_modules changed during live build")
     if args.manifest.read_bytes() != raw:
         raise BuildError("reviewed build manifest changed during build")
     receipt = {
-        "schema": "aula-ti8168-sip-endpoint-live-build-receipt-v1",
+        "schema": receipts.BUILD_SCHEMA,
         "artifacts": {
             **{name: {"path": str(path.resolve()), "sha256": digest(path)} for name, path in artifacts.items()},
             "ui_dist": tree_receipt(ui_dist),
         },
+        "host_tools": initial_tools,
         "input_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+        "node_modules": initial_modules,
         "source_sha256": initial_source,
     }
     receipt_path = build / "receipt.json"

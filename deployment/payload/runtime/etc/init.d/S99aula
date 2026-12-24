@@ -18,9 +18,11 @@ sip_dns_servers() {
     [ -f "$resolver" ] && [ -O "$resolver" ] || return 1
     find "$resolver" -prune \( -perm -020 -o -perm -002 \) | grep -q . && return 1
     [ "$(wc -c < "$resolver")" -le 4096 ] || return 1
-    awk '$1 == "nameserver" {
-        if (NF < 2 || ++count > 3) exit 1
-        printf "%s%s", (count == 1 ? "" : ","), $2
+    # The daemon takes up to three IPv4 addresses; anything else is left out.
+    awk '$1 == "nameserver" && count < 3 {
+        if (split($2, part, ".") != 4) next
+        for (i = 1; i <= 4; i++) if (part[i] !~ /^(0|[1-9][0-9]?[0-9]?)$/ || part[i] > 255) next
+        printf "%s%s", (++count == 1 ? "" : ","), $2
     }' "$resolver"
 }
 
@@ -189,8 +191,42 @@ fail_startup() {
     exit 1
 }
 
+service_identity() {
+    case $1 in device) echo root ;; sip) echo aula-sip ;; gateway) echo aula-gateway ;; web) echo aula-web ;; esac
+}
+
 case ${1:-start} in
+    restart-crashed)
+        # A stop removes the PID files, so one without a process is left by a crash.
+        restart_failed=0
+        for service in device sip gateway web; do
+            pid=$PID_DIR/$service.pid
+            [ -e "$pid" ] && ! pid_is_live "$pid" || continue
+            ended_pid=$(read_owned_pid "$pid") && stop_one "$service" || {
+                restart_failed=1
+                continue
+            }
+            if ! start_one "$service" "$(service_identity "$service")"; then
+                # Without the file the service would count as stopped by an operator.
+                [ -e "$pid" ] || { printf '%s\n' "$ended_pid" > "$pid" && chmod 0644 "$pid"; }
+                printf '%s\n' "service could not be started: $service" >&2
+                restart_failed=1
+                continue
+            fi
+            sleep 1
+            pid_is_live "$pid" || {
+                printf '%s\n' "service ended again: $service" >&2
+                restart_failed=1
+            }
+        done
+        [ "$restart_failed" = 0 ] || exit 1
+        ;;
     start)
+        for service in device sip gateway web; do
+            pid_is_live "$PID_DIR/$service.pid" || continue
+            printf '%s\n' "already running, nothing was changed: $service" >&2
+            exit 1
+        done
         mkdir -p "$PID_DIR" "$CONTROL_DIR" "$GATEWAY_DIR" "$STATE" "$STATE/sip"
         chown root:root "$PID_DIR"
         chmod 0755 "$PID_DIR"
@@ -205,6 +241,10 @@ case ${1:-start} in
         [ -e "$READY_MARKER" ] || { printf '%s\n' 'vendor media is not ready' >&2; exit 1; }
         [ -d "$STATE/device" ] && [ ! -L "$STATE/device" ] || fail_startup device
         prepare_state_view
+        # Services that ended without a stop leave their PID files behind.
+        for service in device sip gateway web; do
+            stop_one "$service" || fail_startup "$service"
+        done
         start_one device root || fail_startup device
         sleep 1
         start_one sip aula-sip || fail_startup sip
@@ -222,5 +262,5 @@ case ${1:-start} in
         stop_all
         ;;
     restart) "$0" stop; "$0" start ;;
-    *) printf '%s\n' "usage: $0 {start|stop|restart}" >&2; exit 2 ;;
+    *) printf '%s\n' "usage: $0 {start|stop|restart|restart-crashed}" >&2; exit 2 ;;
 esac

@@ -167,14 +167,7 @@ def build_receipt() -> dict[str, Any]:
         value = read_private_json(BUILD_RECEIPT)
     except FileNotFoundError as error:
         raise GateError("fresh live-build receipt is absent") from error
-    if not isinstance(value, dict) or set(value) != {
-        "schema", "artifacts", "input_manifest_sha256", "source_sha256",
-    }:
-        raise GateError("live-build receipt schema is inexact")
-    if value["schema"] != "aula-ti8168-sip-endpoint-live-build-receipt-v1":
-        raise GateError("live-build receipt is malformed")
-    if not is_sha256(value["input_manifest_sha256"]):
-        raise GateError("live-build input-manifest digest is malformed")
+    receipts.require_build_receipt(value, error=GateError, context="live-build receipt")
     if not is_sha256(value["source_sha256"]):
         raise GateError("live-build source digest is malformed")
     if value["source_sha256"] != source_digest():
@@ -223,7 +216,14 @@ def exact_artifact_path(receipt: dict[str, Any], name: str) -> str:
     return str(path)
 
 
+def require_product_acceptance() -> None:
+    raise GateError(
+        "product acceptance is unavailable in the synthetic QEMU lane; no live gate receipt can be created"
+    )
+
+
 def run_gates(entropy_helper: Path) -> None:
+    require_product_acceptance()
     if not entropy_helper.is_absolute() or not entropy_helper.is_file() or entropy_helper.is_symlink():
         raise GateError("QEMU entropy helper must be an absolute regular non-symlink file")
     receipt = build_receipt()

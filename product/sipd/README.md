@@ -105,7 +105,9 @@ reception or renderer readiness.
 
 Active send-only streams still authenticate and process RTCP feedback. PLI/FIR
 must target the local media SSRC and pass the existing rate limit; inbound RTP
-is discarded without playout. Inactive streams remain skipped. When committed
+is discarded without playout. Feedback also counts while the peer sends no
+media of its own; its address, port and SRTCP protection are checked as always.
+Inactive streams remain skipped. When committed
 media is released, the daemon writes numeric packet, rejection and
 keyframe-request totals to its log without peer identifiers or payloads. Early
 authenticated send-only RTCP reports also provide bounded numeric loss and
@@ -148,19 +150,34 @@ system-wide buffer settings are unchanged.
 
 Expired source-packet gaps discard partial H.264 assembly. Valid orphan
 fragments are dropped, and a new fragment start can recover the assembly.
+A full reorder buffer ends the wait like an expired deadline, and the reader
+continues with the next stored packet. A new SSRC restarts reordering and
+assembly. Up to 50 camera packets in a row that cannot be decoded are dropped;
+one more ends the stream with an error.
 Sequence jumps beyond the reorder window wait for the configured jitter deadline
 before resynchronizing. Buffered frames remain queued until the consumer has
-read the preceding frame. Malformed payloads, incompatible profiles and
-resource-limit failures retain their error handling. After a valid IDR
+read the preceding frame. A wrong profile in the stream ends it at once; the
+profile that the camera's SDP names is not compared. After a valid IDR
 establishes synchronization, dependent frames are delivered. Packet loss,
 changed parameter sets, reconnect or a keyframe request clears synchronization
 until another valid IDR arrives.
 
 The native reader refreshes its RTSP session with an empty `GET_PARAMETER`
 request at most ten seconds apart, using the advertised session timeout. Only
-one refresh may be pending; a missing or invalid reply enters bounded reconnect
-recovery while malformed media retains its existing error handling. Media
+one refresh may be pending. A missing reply or `454 Session Not Found` enters
+bounded reconnect recovery; any other reply shows that the camera is alive. A
+camera that does not support `GET_PARAMETER` gets `OPTIONS` instead. Media
 continues to drain while a refresh response is pending.
+
+Each handshake step may take five seconds, and ten seconds without an RTP
+packet end a playing stream; both lead to reconnect recovery. After a session
+has played once, a failed connect or handshake uses up one reconnect attempt.
+Arriving media starts the count again; a camera that answers `PLAY` but sends
+nothing uses the attempts up.
+A changed H.264 profile or an unsupported codec ends the stream, as does the last
+failed attempt. Media that arrives just ahead of the PLAY answer is dropped.
+The `Transport` answer to each SETUP must name the interleaved channel pair, or
+for UDP the server ports.
 
 Eligible RTP/RTCP sockets also wake control and PJSIP waits. PJSIP observes
 owned duplicate descriptors through one-byte asynchronous peek operations;
@@ -203,6 +220,10 @@ choose one), and links `.work/build/sipd-pjsip/aula-sipd`. Everything stays
 below `.work/`. It needs `curl`, `make`, a C compiler, and OpenSSL development
 files.
 
+`make sipd-pjsip-test` also runs the tests with this build. They include real
+calls over UDP, TCP and TLS against a scripted peer on loopback and need
+Python 3.11 or newer.
+
 The SIP endpoint needs a local URI, which the configuration accepts only with
 `enable_public_network = true`. For a loopback private-lab run, copy the host
 example and set, under `[sip]`:
@@ -212,8 +233,12 @@ uri = sip:aula@127.0.0.1
 enable_public_network = true
 ```
 
-The SIP listeners (UDP, TCP, and TLS) bind to the same address as media,
-`[media] bind_address`, so this run stays on `127.0.0.1`.
+The SIP sockets bind to the same address as media, `[media] bind_address`, so
+this run stays on `127.0.0.1`. The UDP socket also receives. Over TCP and TLS the
+daemon only opens connections and never listens: requests of the peer arrive on
+the connection of the call. The Contact names this end of that connection, or the
+UDP socket. An established call ends when its connection does; a call that was
+not yet answered is tried again.
 
 ## Optional integrations
 
@@ -231,9 +256,20 @@ SDES supports `AES_CM_128_HMAC_SHA1_80` with an inline key and an optional
 positive key lifetime, written as decimal or `2^N`, up to `2^48` packets.
 Transmit and receive lifetimes are enforced separately for RTP and RTCP;
 RTCP is additionally capped at `2^31` packets. Reaching either limit exhausts
-that direction's key for both protocols. The answer must select the
-offered crypto tag. MKI, additional key/session parameters, and other crypto
+that direction's key for both protocols. An offer may list several suites; the
+first supported line is used, and an offer without one is refused. The answer
+must select the offered crypto tag. MKI, additional key/session parameters, and other crypto
 suites are rejected. This does not establish AES-GCM support.
+
+The peer can turn video off with a re-INVITE whose video section has port zero.
+The call then continues with audio only until another re-INVITE brings video
+back; video that was encrypted in this call cannot come back in clear. An
+initial answer without video is still refused. An address line in a media
+section takes precedence over the one of the session.
+
+Received packets may have up to 1500 bytes; `media.rtp_mtu` limits only what the
+daemon sends. The stream of the peer is locked to one SSRC. After an RTCP BYE or
+two seconds without a packet, the same address and port may start another one.
 
 SDP answer selection can ignore unsupported audio formats with valid payload
 mappings when a supported codec remains available. Transmit and receive payload
@@ -248,7 +284,8 @@ unavailable for that call.
 The native RTSP backend discovers the source H.264 profile from its first SPS
 before creating an offer. This bounded preflight opens a temporary RTSP stream,
 discards media, and closes it after reading the codec metadata. The offer uses
-that observed profile; the call source and transmit gate check it again.
+that observed profile, or on the first preflight the profile the SDP names if
+no keyframe arrives in time; the call source and transmit gate check it again.
 Equivalent RFC 6184 subprofiles can match at the same level. This does not
 transcode video or lower the source level.
 

@@ -12,6 +12,11 @@
 
 static int session_is_expired(const aula_gateway_session *session, uint64_t now);
 
+/* A session that another worker has seen after `now` was read is live. */
+static int session_slot_is_free(const aula_gateway_session *session, uint64_t now) {
+  return !session->used || (now >= session->last_seen_at && session_is_expired(session, now));
+}
+
 /* Slot choice for a new session of `username`:
  * 1. once the user holds AULA_GATEWAY_SESSIONS_PER_USER live sessions, their
  *    own least-recently-seen one, so one account cannot hold every slot;
@@ -30,7 +35,7 @@ static aula_gateway_session *session_slot_for_role(aula_gateway *gateway, const 
   size_t index;
   for (index = 0U; index < gateway->config.max_sessions; ++index) {
     aula_gateway_session *session = &gateway->sessions[index];
-    if (!session->used || session_is_expired(session, now)) {
+    if (session_slot_is_free(session, now)) {
       if (available == NULL) available = session;
       continue;
     }
@@ -213,6 +218,8 @@ static int device_origin(const aula_gateway_request *request, char origin[80], i
   } else {
     return 0;
   }
+  /* Browsers leave the scheme's default port out of Origin. */
+  if (port == 443U && length > 4 && (size_t)length < 80U) origin[length - 4] = '\0';
   return length > 0 && (size_t)length < 80U;
 }
 
@@ -224,7 +231,9 @@ int gateway_request_origin_is_allowed(const aula_gateway *gateway, const aula_ga
     if (request->origin != NULL) {
       if (strcmp(request->origin, expected) == 0) return 1;
       char localhost[32];
-      int localhost_length = snprintf(localhost, sizeof(localhost), "https://localhost:%s", request->server_port);
+      int localhost_length = strcmp(request->server_port, "443") == 0 ?
+          snprintf(localhost, sizeof(localhost), "https://localhost") :
+          snprintf(localhost, sizeof(localhost), "https://localhost:%s", request->server_port);
       return loopback && localhost_length > 0 && (size_t)localhost_length < sizeof(localhost) &&
           strcmp(request->origin, localhost) == 0;
     }
@@ -272,9 +281,12 @@ aula_gateway_session *gateway_find_session_by_token(
   return NULL;
 }
 
+/* Workers read the clock before they take the lock, so a request can be a
+ * little older than the last one that was seen. */
 static int session_is_expired(const aula_gateway_session *session, uint64_t now) {
-  return now < session->last_seen_at ||
-      now - session->last_seen_at > AULA_GATEWAY_SESSION_IDLE_SECONDS ||
+  return now + AULA_GATEWAY_CLOCK_LAG_SECONDS < session->last_seen_at ||
+      (now > session->last_seen_at &&
+       now - session->last_seen_at > AULA_GATEWAY_SESSION_IDLE_SECONDS) ||
       now < session->created_at ||
       now - session->created_at > AULA_GATEWAY_SESSION_ABSOLUTE_SECONDS;
 }
@@ -287,8 +299,12 @@ int gateway_session_csrf_is_valid(const aula_gateway_session *session, const cha
   return valid;
 }
 
+static void mark_session_seen(aula_gateway_session *session, uint64_t now) {
+  if (now > session->last_seen_at) session->last_seen_at = now;
+}
+
 static int refresh_session(aula_gateway_session *session, uint64_t now, char cookie[256], int force_rotation) {
-  session->last_seen_at = now;
+  mark_session_seen(session, now);
   if (!force_rotation && (now < session->rotated_at ||
       now - session->rotated_at < AULA_GATEWAY_SESSION_ROTATE_SECONDS))
     return 1;
@@ -414,7 +430,7 @@ int aula_gateway_preview_authorize(aula_gateway *gateway, const aula_gateway_req
   if (!preview_request_is_allowed(gateway, request, response)) goto cleanup;
   session = preview_session_authorize(gateway, request, response);
   if (session == NULL) goto cleanup;
-  session->last_seen_at = request->now;
+  mark_session_seen(session, request->now);
   /* nosemgrep - length bounded */
   (void)memcpy(lease->session_id, session->session_id, sizeof(lease->session_id));
   lease->expires_at = request->now + AULA_GATEWAY_PREVIEW_MAX_SECONDS;
@@ -442,7 +458,7 @@ int aula_gateway_preview_lease_valid(aula_gateway *gateway, const aula_gateway_p
     if (session_is_expired(session, now) || account == NULL ||
         account->role != session->role || session->role < AULA_GATEWAY_ROLE_VIEWER)
       goto cleanup;
-    session->last_seen_at = now;
+    mark_session_seen(session, now);
     result = 1;
     break;
   }

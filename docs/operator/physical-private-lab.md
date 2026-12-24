@@ -53,7 +53,13 @@ QEMU_ENTROPY_HELPER=/absolute/reviewed/arm-helper make live-gates
 native dependency, and ABI inputs plus the prepared, locked console dependency
 cache. Add the optional `toolchain.node` path and SHA-256 record when the host
 Node executable is outside the restricted system PATH; the example includes it.
-The UI build requires a ready cache and cannot install dependencies.
+The UI build requires a ready cache and cannot install dependencies. The build
+receipt also records path, digest and version of `cmake`, `make`, `node` and
+`python3`, and one digest over the contents of the console's `node_modules`,
+without the folders `.tmp`, `.vite` and `.vite-temp` that the UI build writes.
+They are compared before and after the build; a later change to them does not
+invalidate the receipt.
+Receipts of earlier versions lack these and are refused; run `live-build` again.
 `live-package` emits a restrictive digest receipt
 only after the independent payload verifier accepts the runtime. `live-gates` requires the repository gate and two-slot QEMU product acceptance
 before binding a receipt to the payload, build inputs, entropy helper, and

@@ -63,21 +63,21 @@ do
 done
 : > "$paths"
 while IFS="$tab" read -r relative mode expected size extra; do
-    [ -z "$extra" ] || exit 1
-    case $relative in ''|*[!A-Za-z0-9._/+:-]*) exit 1 ;; esac
-    case $relative:$mode:$expected:$size in *'..'*:*|/*:*|*'//'*) exit 1 ;; esac
-    case $mode in 0444|0555) ;; *) exit 1 ;; esac
-    case $expected in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) exit 1 ;; esac
-    [ "${#expected}" = 64 ] || exit 1
-    case $size in ''|*[!0-9]*) exit 1 ;; esac
+    [ -z "$extra" ] || die "manifest row has too many fields: $relative"
+    case $relative in ''|*[!A-Za-z0-9._/+:-]*) die 'manifest contains an unsafe path' ;; esac
+    case $relative:$mode:$expected:$size in *'..'*:*|/*:*|*'//'*) die "manifest path is unsafe: $relative" ;; esac
+    case $mode in 0444|0555) ;; *) die "manifest mode is unsupported: $relative" ;; esac
+    case $expected in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]*) ;; *) die "manifest digest is malformed: $relative" ;; esac
+    [ "${#expected}" = 64 ] || die "manifest digest is malformed: $relative"
+    case $size in ''|*[!0-9]*) die "manifest size is malformed: $relative" ;; esac
     file=$payload/$relative
-    [ -f "$file" ] && [ ! -L "$file" ] || exit 1
-    find "$file" -prune \( -perm -020 -o -perm -002 \) -print | grep -q . && exit 1
+    [ -f "$file" ] && [ ! -L "$file" ] || die "payload file is absent: $relative"
+    find "$file" -prune \( -perm -020 -o -perm -002 \) -print | grep -q . && die "payload file is writable: $relative"
     permissions=$(LC_ALL=C ls -ld "$file" | awk 'NR == 1 {print $1}')
     permissions=${permissions%@}; permissions=${permissions%+}
-    case $mode:$permissions in 0444:-r--r--r--|0555:-r-xr-xr-x) ;; *) exit 1 ;; esac
-    [ "$(wc -c < "$file" | tr -d ' ')" = "$size" ] || exit 1
-    [ "$(sha256_file "$file")" = "$expected" ] || exit 1
+    case $mode:$permissions in 0444:-r--r--r--|0555:-r-xr-xr-x) ;; *) die "payload file mode changed: $relative" ;; esac
+    [ "$(wc -c < "$file" | tr -d ' ')" = "$size" ] || die "payload file size changed: $relative"
+    [ "$(sha256_file "$file")" = "$expected" ] || die "payload file content changed: $relative"
     printf '%s\n' "$relative" >> "$paths"
     count=$((count + 1))
 done < "$entries" || die 'manifest content validation failed'

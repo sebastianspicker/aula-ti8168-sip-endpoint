@@ -1,6 +1,5 @@
 static void pjsip_destroy(void *context, void *opaque) {
   (void)context;
-  if (pjsip_callback_instance == opaque) pjsip_callback_instance = NULL;
   pjsip_release_instance((aula_pjsip_instance *)opaque);
 }
 
@@ -60,6 +59,7 @@ static aula_status pjsip_resolve_request(
   char host[256];
   char service[6];
   aula_sip_dial_target parsed;
+  uint16_t port;
   aula_status status;
   if (request == NULL || result == NULL || request->target_uri == NULL ||
       aula_sip_parse_dial_target(request->target_uri, &parsed) != AULA_STATUS_OK)
@@ -70,10 +70,14 @@ static aula_status pjsip_resolve_request(
     return AULA_STATUS_INVALID_DATA;
   (void)memcpy(host, host_end, strcspn(host_end, ":;"));
   host[strcspn(host_end, ":;")] = '\0';
-  (void)snprintf(service, sizeof(service), "%u", (unsigned int)parsed.port);
+  /* The parser reports 5060 when the URI names no port. */
+  port = parsed.has_explicit_port == 0 &&
+                 request->preferred_transport == AULA_TRANSPORT_TLS ?
+             5061U : parsed.port;
+  (void)snprintf(service, sizeof(service), "%u", (unsigned int)port);
   status = instance == NULL ? AULA_STATUS_AGAIN :
       aula_sip_crc_route_resolve_initial(
-          &instance->crc_route, instance->profile, host, parsed.port,
+          &instance->crc_route, instance->configuration->profile, host, port,
           request->preferred_transport, result);
   if (status == AULA_STATUS_OK) return status;
   if (status != AULA_STATUS_AGAIN) return status;
@@ -121,7 +125,8 @@ static aula_status pjsip_resolve_native_destination(
                  (unsigned int)destination->port);
   status = allow_configured_crc_route == 0 || instance == NULL ?
       AULA_STATUS_AGAIN : aula_sip_crc_route_resolve_initial(
-          &instance->crc_route, instance->profile, destination->host,
+          &instance->crc_route, instance->configuration->profile,
+          destination->host,
           destination->port, destination->transport, result);
   if (status == AULA_STATUS_OK) return status;
   if (status != AULA_STATUS_AGAIN) return status;
@@ -159,11 +164,21 @@ static aula_status pjsip_apply_pinned_fallback(
   return AULA_STATUS_OK;
 }
 
+static int pjsip_next_hop_matches_dialog(
+    const aula_sip_transport_info *next_hop,
+    const aula_pjsip_dialog *dialog) {
+  return next_hop->transport == dialog->peer.transport &&
+         next_hop->remote_address_length == dialog->peer.remote_address_length &&
+         next_hop->remote_port == dialog->peer.remote_port &&
+         memcmp(next_hop->remote_address, dialog->peer.remote_address,
+                next_hop->remote_address_length) == 0;
+}
+
 static aula_status pjsip_authorize_uri_destination(
-    aula_pjsip_instance *instance, const pjsip_uri *uri,
-    aula_transport inherited_transport,
+    aula_pjsip_instance *instance, const aula_pjsip_dialog *dialog,
+    const pjsip_uri *uri, aula_transport inherited_transport,
     const aula_sip_transport_info *pinned_fallback_peer,
-    const aula_sip_transport_info *preferred_peer,
+    aula_pjsip_verified_host *verified,
     aula_sip_transport_info *out_peer, int allow_configured_crc_route) {
   pjsip_native_uri_destination destination;
   aula_sip_resolver_result result;
@@ -181,8 +196,16 @@ static aula_status pjsip_authorize_uri_destination(
     pjsip_log_failure("authorize-uri-prepare", (int)status, 0);
     return status;
   }
+  /* The lookup blocks the only thread, media included. A name that has led to
+   * the peer of this call once can only be sent to that peer anyway. */
+  if (verified->port == destination.port &&
+      verified->transport == destination.transport &&
+      strcmp(verified->host, destination.host) == 0) {
+    *out_peer = dialog->peer;
+    return AULA_STATUS_OK;
+  }
   status = pjsip_resolve_native_destination(
-      instance, &destination, &result, preferred_peer,
+      instance, &destination, &result, &dialog->peer,
       allow_configured_crc_route);
   if (status != AULA_STATUS_OK) {
     pjsip_log_failure("authorize-uri-resolve", (int)status, 0);
@@ -194,13 +217,20 @@ static aula_status pjsip_authorize_uri_destination(
     pjsip_log_failure("authorize-uri-fallback", (int)status, 0);
     return status;
   }
-  if (fallback_complete != 0) return status;
-  status = pjsip_reauthorize_transport(instance, &result.peer);
-  if (status == AULA_STATUS_OK)
+  if (fallback_complete == 0) {
+    status = pjsip_reauthorize_transport(instance, &result.peer);
+    if (status != AULA_STATUS_OK) {
+      pjsip_log_failure("authorize-uri-reauthorize", (int)status, 0);
+      return status;
+    }
     *out_peer = pinned_fallback_peer == NULL ? result.peer : *pinned_fallback_peer;
-  else
-    pjsip_log_failure("authorize-uri-reauthorize", (int)status, 0);
-  return status;
+  }
+  if (pjsip_next_hop_matches_dialog(out_peer, dialog)) {
+    (void)memcpy(verified->host, destination.host, sizeof(verified->host));
+    verified->port = destination.port;
+    verified->transport = destination.transport;
+  }
+  return AULA_STATUS_OK;
 }
 
 static aula_status pjsip_authorize_dialog_routes(
@@ -215,14 +245,15 @@ static aula_status pjsip_authorize_dialog_routes(
   aula_sip_transport_info next_hop;
   int has_route = 0;
   aula_status status = pjsip_authorize_uri_destination(
-      instance, dialog->dialog->target, inherited_transport, fallback_peer,
-      &dialog->peer, &target_peer, allow_configured_crc_route);
+      instance, dialog, dialog->dialog->target, inherited_transport,
+      fallback_peer, &dialog->verified_target, &target_peer,
+      allow_configured_crc_route);
   for (route = dialog->dialog->route_set.next;
        status == AULA_STATUS_OK && route != &dialog->dialog->route_set;
        route = route->next) {
     status = pjsip_authorize_uri_destination(
-        instance, route->name_addr.uri, inherited_transport, fallback_peer,
-        &dialog->peer, &route_peer, 0);
+        instance, dialog, route->name_addr.uri, inherited_transport,
+        fallback_peer, &dialog->verified_route, &route_peer, 0);
     if (status == AULA_STATUS_OK && has_route == 0) {
       next_hop = route_peer;
       has_route = 1;
@@ -280,16 +311,6 @@ static aula_status pjsip_authorize_pinned_tls_target(
   }
   *out_next_hop = dialog->peer;
   return AULA_STATUS_OK;
-}
-
-static int pjsip_next_hop_matches_dialog(
-    const aula_sip_transport_info *next_hop,
-    const aula_pjsip_dialog *dialog) {
-  return next_hop->transport == dialog->peer.transport &&
-         next_hop->remote_address_length == dialog->peer.remote_address_length &&
-         next_hop->remote_port == dialog->peer.remote_port &&
-         memcmp(next_hop->remote_address, dialog->peer.remote_address,
-                next_hop->remote_address_length) == 0;
 }
 
 static aula_status pjsip_authorize_dialog_destinations_internal(
@@ -408,8 +429,6 @@ static pj_status_t pjsip_acquire_authorized_transport(
   (void)pjsip_tx_data_dec_ref(hint);
   return status;
 }
-
-#include "pjsip_registration.inc"
 
 #include "pjsip_address.inc"
 

@@ -11,6 +11,12 @@
 #define AULA_MEDIA_SESSION_MAX_CODECS (AULA_SDP_MAX_SELECTED_CODECS * 2U)
 #define AULA_MEDIA_SESSION_FEEDBACK_MINIMUM_INTERVAL_MS 250U
 #define AULA_MEDIA_SESSION_RX_REORDER_HOLD_NS UINT64_C(20000000)
+/* A silent peer may start a new stream with another SSRC. */
+#define AULA_MEDIA_SESSION_RX_SILENCE_NS UINT64_C(2000000000)
+/* Sends that fail for this long without a success end the call. */
+#define AULA_MEDIA_SESSION_SEND_FAILURE_LIMIT_NS UINT64_C(10000000000)
+/* A larger step of the camera clock against real time is a new clock. */
+#define AULA_MEDIA_SESSION_VIDEO_CLOCK_JUMP_NS UINT64_C(5000000000)
 
 typedef struct aula_media_session_stream {
   aula_rtp_session *transport;
@@ -27,7 +33,11 @@ typedef struct aula_media_session_stream {
   uint64_t sent_packets;
   uint64_t sent_octets;
   uint64_t send_drop_packets;
+  uint64_t send_failing_since_ns;
+  uint64_t send_failed_ns;
   uint32_t received_ssrc;
+  uint64_t received_ns;        /* when its last packet arrived */
+  int peer_left;               /* it has said goodbye */
   aula_rx_playout playout;
 } aula_media_session_stream;
 
@@ -60,6 +70,11 @@ struct aula_media_session {
   int video_transmission_ready;
   int video_transmit_enabled;
   int audio_muted;
+  uint64_t audio_muted_since_ns;
+  int audio_talkspurt_starts;
+  uint64_t video_clock_offset_ns;
+  uint64_t video_clock_pts_ns;
+  uint64_t video_clock_sent_ns;
   aula_media_session_stream video;
   aula_media_session_stream audio;
   aula_rx_shim *receive_shim;
@@ -97,6 +112,9 @@ struct aula_media_session {
   aula_media_session_status status;
 };
 
+/* 8 kHz samples of a mute that is still running; 0 while audio is sent. */
+uint32_t aula_media_session_muted_samples_internal(
+    const aula_media_session *session, uint64_t now_ns);
 int aula_media_session_direction_sends(aula_sdp_direction direction);
 void aula_media_session_record_error(aula_media_session *session, aula_status status);
 void aula_media_session_record_activity(aula_media_session *session);
@@ -135,7 +153,7 @@ aula_status aula_media_session_prepare_select_codecs_internal(
     aula_media_session *session, const aula_sdp_negotiated_media *video,
     const aula_sdp_receive_media *receive_video,
     const aula_sdp_negotiated_media *audio,
-    const aula_sdp_receive_media *receive_audio);
+    const aula_sdp_receive_media *receive_audio, int video_off);
 aula_status aula_media_session_select_dtmf_internal(
     const aula_sdp_negotiated_media *media,
     const aula_sdp_receive_media *receive_media,
@@ -177,6 +195,8 @@ void aula_media_session_report_rtcp_internal(
     const aula_media_session *session, const aula_media_session_stream *stream,
     aula_bytes packet);
 
+void aula_rx_shim_forget_source_internal(aula_rx_shim *shim, uint32_t media_id,
+                                          uint32_t ssrc);
 aula_status aula_rx_shim_accept_rtcp_source_internal(
     aula_rx_shim *shim, uint32_t media_id, const aula_rtp_source *source,
     aula_bytes packet, aula_rtcp_compound_summary *summary);

@@ -65,7 +65,9 @@ static const route_spec ROUTES[] = {
   {"/zoom/api/v1/settings", "PATCH", "SCHEMA_INVALID", "settings schema is invalid",
       AULA_CONTROL_OPCODE_SETTINGS, AULA_GATEWAY_ROLE_ADMIN, R_MUTATION | R_BODY, 400U,
       gateway_schema_settings_request},
-  {"/zoom/api/v1/settings/credentials", "POST", "SCHEMA_INVALID", "body schema is invalid",
+  {"/zoom/api/v1/settings/credentials", "POST", "SCHEMA_INVALID",
+      "username must be 1 to 256 and password 12 to 256 printable ASCII characters, "
+      "without double quotes or backslashes",
       AULA_CONTROL_OPCODE_REPLACE_CREDENTIAL, AULA_GATEWAY_ROLE_ADMIN,
       R_MUTATION | R_REDACT | R_BODY, 400U, gateway_schema_credentials_request},
   {"/zoom/api/v1/users", "GET", NULL, NULL,

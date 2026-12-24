@@ -3,6 +3,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 
 typedef enum native_sdp_media_kind {
   NATIVE_SDP_NONE = 0,
@@ -17,13 +18,15 @@ typedef struct native_sdp_media {
   uint8_t payload_type;
   uint32_t clock_rate;
   uint8_t channels;
-  aula_aac_config aac;
   aula_rtsp_h264_capability h264;
   uint8_t declared_payload_types[128];
+  /* Audio fmtp lines by payload type; they may precede their rtpmap. */
+  const uint8_t *audio_fmtp[128];
+  uint16_t audio_fmtp_length[128];
+  uint8_t audio_fmtp_repeated[128];
   uint8_t fmtp_payload_type;
   int control_seen;
   int codec_seen;
-  int config_seen;
   int h264_fmtp_seen;
 } native_sdp_media;
 
@@ -127,7 +130,7 @@ static int native_sdp_control_safe(const uint8_t *value, size_t length) {
   size_t component_start = 0U;
   if (value == NULL || length == 0U || value[0] == '/' || value[0] == '.') return 0;
   for (index = 0U; index < length; ++index) {
-    if (!aula_rtsp_path_character(value[index])) return 0;
+    if (!aula_rtsp_path_character(value[index]) && value[index] != '=') return 0;
     if (value[index] == '/') {
       if (!native_sdp_path_component_safe(value, component_start, index)) return 0;
       component_start = index + 1U;
@@ -168,7 +171,7 @@ static int native_sdp_codec(const uint8_t *line, size_t length, size_t cursor,
   uint32_t rate;
   uint32_t channels = 1U;
   if (cursor + codec_length > length ||
-      memcmp(line + cursor, codec, codec_length) != 0 ||
+      strncasecmp((const char *)line + cursor, codec, codec_length) != 0 ||
       cursor + codec_length >= length || line[cursor + codec_length] != '/') {
     return 0;
   }
@@ -266,7 +269,8 @@ static aula_status native_sdp_find_fmtp_config(const uint8_t *line,
   size_t start;
   if (line == NULL || out_value == NULL || out_length == NULL) return AULA_STATUS_INVALID_ARGUMENT;
   while (cursor + sizeof(config_name) - 1U <= length &&
-         memcmp(line + cursor, config_name, sizeof(config_name) - 1U) != 0) cursor++;
+         strncasecmp((const char *)line + cursor, config_name,
+                     sizeof(config_name) - 1U) != 0) cursor++;
   if (cursor + sizeof(config_name) - 1U > length) return AULA_STATUS_INVALID_DATA;
   start = cursor + sizeof(config_name) - 1U;
   cursor = start;
@@ -277,36 +281,48 @@ static aula_status native_sdp_find_fmtp_config(const uint8_t *line,
   return AULA_STATUS_OK;
 }
 
-static aula_status native_sdp_aac_config(native_sdp_media *media,
-                                           const uint8_t *line, size_t length) {
+static void native_sdp_note_audio_fmtp(native_sdp_media *media,
+                                        const uint8_t *line, size_t length) {
   static const char prefix[] = "a=fmtp:";
   uint32_t payload_type;
   size_t cursor = sizeof(prefix) - 1U;
+  if (media == NULL || media->kind != NATIVE_SDP_AUDIO ||
+      !native_sdp_prefix(line, length, prefix)) return;
+  if (!native_sdp_decimal(line, length, &cursor, 127U, &payload_type) ||
+      cursor >= length || line[cursor] != ' ') return;
+  if (media->audio_fmtp[payload_type] != NULL) {
+    media->audio_fmtp_repeated[payload_type] = 1U;
+    return;
+  }
+  media->audio_fmtp[payload_type] = line;
+  media->audio_fmtp_length[payload_type] = (uint16_t)length;
+}
+
+static aula_status native_sdp_aac_config(const native_sdp_media *media,
+                                          aula_aac_config *out_config) {
+  const uint8_t *line = media->audio_fmtp[media->payload_type];
+  size_t length = media->audio_fmtp_length[media->payload_type];
+  size_t cursor = 0U;
   size_t config_length;
   const uint8_t *config_value;
   uint8_t asc[2];
-  if (media == NULL || media->kind != NATIVE_SDP_AUDIO ||
-      !native_sdp_prefix(line, length, prefix)) return AULA_STATUS_OK;
-  if (!native_sdp_decimal(line, length, &cursor, 127U, &payload_type) ||
-      cursor >= length || line[cursor] != ' ' || !media->codec_seen ||
-      payload_type != media->payload_type) return AULA_STATUS_OK;
-  if (media->config_seen != 0 || native_sdp_find_fmtp_config(
-      line, length, cursor + 1U, &config_value, &config_length) != AULA_STATUS_OK ||
+  if (line == NULL) return AULA_STATUS_UNSUPPORTED;
+  while (cursor < length && line[cursor] != ' ') cursor++;
+  if (media->audio_fmtp_repeated[media->payload_type] != 0U ||
+      native_sdp_find_fmtp_config(line, length, cursor + 1U, &config_value,
+                                   &config_length) != AULA_STATUS_OK ||
       native_sdp_parse_asc_hex(config_value, config_length, asc) !=
       AULA_STATUS_OK) return AULA_STATUS_INVALID_DATA;
-  if (aula_aac_parse_audio_specific_config((aula_bytes){asc, sizeof(asc)},
-                                            &media->aac) != AULA_STATUS_OK) {
-    return AULA_STATUS_UNSUPPORTED;
-  }
-  media->config_seen = 1;
-  return AULA_STATUS_OK;
+  return aula_aac_parse_audio_specific_config((aula_bytes){asc, sizeof(asc)},
+      out_config) == AULA_STATUS_OK ? AULA_STATUS_OK : AULA_STATUS_UNSUPPORTED;
 }
 
 static int native_sdp_field_equals(const uint8_t *field, size_t length,
                                    const char *name) {
   /* Flawfinder: ignore - argument NUL-terminated */
   size_t name_length = strlen(name);
-  return length == name_length && memcmp(field, name, name_length) == 0;
+  return length == name_length &&
+      strncasecmp((const char *)field, name, name_length) == 0;
 }
 
 static size_t native_sdp_skip_fmtp_separators(
@@ -404,8 +420,7 @@ static aula_status native_sdp_collect(native_sdp_media *media,
   if (media == NULL || media->kind == NATIVE_SDP_NONE) return AULA_STATUS_OK;
   status = native_sdp_rtpmap(media, line, length);
   if (status != AULA_STATUS_OK) return status;
-  status = native_sdp_aac_config(media, line, length);
-  if (status != AULA_STATUS_OK) return status;
+  native_sdp_note_audio_fmtp(media, line, length);
   status = native_sdp_h264_fmtp(media, line, length);
   if (status != AULA_STATUS_OK) return status;
   return native_sdp_control(media, line, length);
@@ -432,14 +447,18 @@ static aula_status native_sdp_finish_audio(const aula_rtsp_uri *aggregate_uri,
                                             const native_sdp_media *media,
                                             aula_rtsp_native_tracks *tracks,
                                             int *audio_found) {
-  if (media->codec_seen == 0 || media->config_seen == 0 || media->control_seen == 0 ||
-      media->clock_rate != media->aac.sample_rate || media->channels != media->aac.channels) {
+  aula_aac_config aac = {0U, 0U, 0U};
+  aula_status status;
+  if (media->codec_seen == 0 || media->control_seen == 0)
     return AULA_STATUS_UNSUPPORTED;
-  }
+  status = native_sdp_aac_config(media, &aac);
+  if (status != AULA_STATUS_OK) return status;
+  if (media->clock_rate != aac.sample_rate || media->channels != aac.channels)
+    return AULA_STATUS_UNSUPPORTED;
   if (*audio_found != 0) return AULA_STATUS_INVALID_DATA;
   *audio_found = 1;
   tracks->aac_payload_type = media->payload_type;
-  tracks->aac = media->aac;
+  tracks->aac = aac;
   return native_sdp_track_uri(aggregate_uri, media->control, media->control_length,
                               &tracks->audio_uri);
 }

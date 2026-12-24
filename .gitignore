@@ -59,7 +59,7 @@
 
 # Ephemeral dependency stores. The console helper normally links its store
 # below .work, but keep accidental package-manager installs out everywhere.
-**/node_modules/
+**/node_modules
 **/.pnpm-store/
 
 # Local environment and credential files. Safe examples may be committed.

@@ -99,9 +99,10 @@ static int user_mutation_precondition(const aula_gateway *gateway, const aula_ga
 
 /* Derives the password hash with the state lock released, as login does, so the 600k PBKDF2
  * rounds do not stall every worker. Returns 0 with the lock held and the response written
- * when the state changed meanwhile (revision or acting session); `hashed` reports whether
- * salt and hash are usable. */
-static int hash_outside_lock(aula_gateway *gateway, const aula_gateway_session *session,
+ * when a retry of this request finished meanwhile or the state changed (revision or acting
+ * session); `hashed` reports whether salt and hash are usable. */
+static int hash_outside_lock(aula_gateway *gateway, aula_gateway_session *session,
+                             const aula_gateway_request *request, route_plan *plan,
                              const char *password, uint8_t salt[AULA_GATEWAY_SALT_BYTES],
                              uint8_t hash[AULA_GATEWAY_HASH_BYTES], int *hashed,
                              aula_gateway_response *response) {
@@ -117,15 +118,17 @@ static int hash_outside_lock(aula_gateway *gateway, const aula_gateway_session *
     gateway_write_error(response, 500U, "INTERNAL", "account state is unavailable");
     return 0;
   }
-  stable = gateway->account_revision == revision && session->used &&
+  stable = session->used &&
       gateway_secure_equal(session->session_id, session_id, sizeof(session_id));
   OPENSSL_cleanse(session_id, sizeof(session_id));
+  if (stable && gateway_preflight(gateway, session, request, plan, response)) return 0;
+  stable = stable && gateway->account_revision == revision;
   if (!stable) gateway_write_error(response, 409U, "REVISION_CONFLICT", "account state changed; retry");
   return stable;
 }
 
 int gateway_handle_user_mutation(aula_gateway *gateway, aula_gateway_session *session,
-                                 const aula_gateway_request *request,
+                                 const aula_gateway_request *request, route_plan *plan,
                                  aula_gateway_response *response, char revoked_username[33]) {
   json_error_t error;
   json_t *root = gateway_parse_json(request->body, &error);
@@ -163,7 +166,8 @@ int gateway_handle_user_mutation(aula_gateway *gateway, aula_gateway_session *se
     gateway_write_error(response, 409U, "REVISION_CONFLICT", "account revision cannot advance");
     return 1;
   }
-  if (!deleting && !hash_outside_lock(gateway, session, password, salt, hash, &hashed, response)) {
+  if (!deleting && !hash_outside_lock(gateway, session, request, plan, password, salt, hash,
+                                      &hashed, response)) {
     json_decref(root);
     OPENSSL_cleanse(salt, sizeof(salt));
     OPENSSL_cleanse(hash, sizeof(hash));

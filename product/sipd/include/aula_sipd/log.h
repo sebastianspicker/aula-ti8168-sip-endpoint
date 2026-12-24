@@ -44,9 +44,15 @@ aula_status aula_log_create(const aula_log_config *config, aula_logger **out_log
 /* Event fields are schema tokens, not arbitrary text. correlation_id must be
  * the daemon-generated 32-character lowercase hexadecimal identifier. */
 aula_status aula_log_write(aula_logger *logger, const aula_log_event *event);
-/* redacted_value is restricted to the logger's fixed redaction/status tokens. */
-aula_status aula_log_write_field(aula_logger *logger, const aula_log_event *event,
-                                   const char *key, const char *redacted_value);
+/* Diagnostic lines go to stderr as "aula-sipd: ...". They name fixed stages and
+ * numbers only, never a peer, an address or key material. They follow the level
+ * and the budget of the logger chosen here; without one they are always
+ * written. The daemon has one logger and one thread. */
+void aula_log_use_for_diagnostics(aula_logger *logger);
+#if defined(__GNUC__)
+__attribute__((format(printf, 2, 3)))
+#endif
+void aula_log_diagnostic(aula_log_level level, const char *format, ...);
 void aula_log_destroy(aula_logger *logger);
 
 #ifdef __cplusplus

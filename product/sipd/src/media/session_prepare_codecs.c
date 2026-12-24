@@ -63,11 +63,13 @@ aula_status aula_media_session_prepare_select_codecs_internal(
     aula_media_session *session, const aula_sdp_negotiated_media *video,
     const aula_sdp_receive_media *receive_video,
     const aula_sdp_negotiated_media *audio,
-    const aula_sdp_receive_media *receive_audio) {
-  aula_status status = select_video(
+    const aula_sdp_receive_media *receive_audio, int video_off) {
+  aula_status status = video_off != 0 ? AULA_STATUS_OK : select_video(
       video, receive_video, &session->video_payload_type,
       &session->video_receive_payload_type);
-  if (status == AULA_STATUS_OK &&
+  if (video_off != 0) {
+    session->negotiated_h264_profile_level_id[0] = '\0';
+  } else if (status == AULA_STATUS_OK &&
       profile_level_id_is_valid(video->h264.profile_level_id)) {
     /* nosemgrep - length bounded */
     (void)memcpy(session->negotiated_h264_profile_level_id,

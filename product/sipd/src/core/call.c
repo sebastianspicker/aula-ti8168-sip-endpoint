@@ -176,10 +176,8 @@ static aula_status apply_inviting_event(aula_call *call, aula_call_event event,
 
 static aula_status apply_establishing_event(aula_call *call, aula_call_event event,
                                              aula_call_transition *out) {
-  if (event == AULA_CALL_EVENT_MEDIA_READY) {
-    call->backoff.attempt = 0U;
+  if (event == AULA_CALL_EVENT_MEDIA_READY)
     return transition(call, event, AULA_CALL_ESTABLISHED, "media_ready", out);
-  }
   if (is_late_dialog_event(event)) return no_op(call, event, "late_dialog_event", out);
   return AULA_STATUS_STATE_ERROR;
 }
@@ -248,11 +246,9 @@ aula_status aula_call_apply_event(aula_call *call, aula_call_event event, aula_c
     if (call->state == AULA_CALL_BACKING_OFF) {
       return transition(call, event, AULA_CALL_TERMINATED, "cancelled_retry", out_transition);
     }
-    if (is_active_state(call->state)) {
+    /* A failed call can still owe the peer an ACK or wait for its last answer. */
+    if (is_active_state(call->state) || call->state == AULA_CALL_FAILED) {
       return transition(call, event, AULA_CALL_TERMINATING, "local_end", out_transition);
-    }
-    if (call->state == AULA_CALL_FAILED) {
-      return transition(call, event, AULA_CALL_TERMINATED, "cancelled_retry", out_transition);
     }
   }
 
@@ -272,6 +268,10 @@ aula_status aula_call_set_backoff_policy(aula_call *call,
   call->backoff = *policy;
   call->backoff.attempt = 0U;
   return AULA_STATUS_OK;
+}
+
+void aula_call_reset_backoff(aula_call *call) {
+  if (call != NULL) call->backoff.attempt = 0U;
 }
 
 aula_status aula_call_schedule_reconnect_with_retry_after(
@@ -296,13 +296,6 @@ aula_status aula_call_schedule_reconnect_with_retry_after(
   if (status != AULA_STATUS_OK) return status;
   *out_delay_ms = delay;
   return AULA_STATUS_OK;
-}
-
-aula_status aula_call_schedule_reconnect(aula_call *call,
-                                           uint32_t random_jitter_ms,
-                                           uint32_t *out_delay_ms) {
-  return aula_call_schedule_reconnect_with_retry_after(
-      call, random_jitter_ms, 0U, out_delay_ms);
 }
 
 void aula_call_destroy(aula_call *call) { if (call != NULL) { (void)memset(call, 0, sizeof(*call)); free(call); } }

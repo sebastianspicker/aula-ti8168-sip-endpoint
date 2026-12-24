@@ -82,6 +82,10 @@ typedef struct aula_sdp_answer_policy {
   int allow_h264_packetization_mode_1;
   aula_sdp_media_target_authorizer remote_target_authorizer;
   void *remote_target_context;
+  /* The fmtp of our own H.264 stream, which the answer describes.  An offered
+   * format must fit its profile.  NULL answers with no more than the
+   * packetization mode and profile of the selected format. */
+  const char *video_format_parameters;
 } aula_sdp_answer_policy;
 
 typedef struct aula_sdp_session aula_sdp_session;
@@ -154,9 +158,6 @@ aula_status aula_sdp_create_initial_srtp_offer(
     const aula_sdp_local_capabilities *capabilities,
     const aula_sdp_srtp_policy *video_srtp, const aula_sdp_srtp_policy *audio_srtp,
     aula_sdp_session **out_offer);
-aula_status aula_sdp_validate_remote_answer(
-    const aula_sdp_session *local_offer, const aula_sdp_session *remote_answer,
-    aula_sdp_negotiated_session **out_negotiated);
 aula_status aula_sdp_negotiate_remote_answer(
     const aula_sdp_session *local_offer, aula_bytes remote_answer,
     aula_sdp_negotiated_session **out_negotiated);
@@ -167,11 +168,6 @@ aula_status aula_sdp_answer_remote_srtp_offer(
     const aula_sdp_session *remote_offer, const aula_sdp_answer_policy *policy,
     const aula_sdp_srtp_policy *video_srtp, const aula_sdp_srtp_policy *audio_srtp,
     aula_sdp_session **out_answer, aula_sdp_negotiated_session **out_negotiated);
-aula_status aula_sdp_select_answer(const aula_sdp_session *offer,
-                                     aula_sdp_session **out_answer);
-aula_status aula_sdp_select_answer_with_policy(const aula_sdp_session *offer,
-                                                 const aula_sdp_answer_policy *policy,
-                                                 aula_sdp_session **out_answer);
 aula_status aula_sdp_serialize(const aula_sdp_session *session,
                                  aula_mutable_bytes *output);
 const aula_sdp_media *aula_sdp_get_video(const aula_sdp_session *session);

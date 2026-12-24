@@ -23,18 +23,29 @@ static int runtime_directory_safe(void) {
       info.st_uid == 0 && (info.st_mode & 0022) == 0;
 }
 
+/* What a crash leaves behind before the gateway group is set. */
+static int directory_is_unfinished(const struct stat *info) {
+  return S_ISDIR(info->st_mode) && info->st_uid == 0 && (info->st_mode & 0777) == 0700;
+}
+
+static int socket_is_ours(const struct stat *info, gid_t group) {
+  return S_ISSOCK(info->st_mode) && info->st_uid == 0 &&
+      ((info->st_gid == group && (info->st_mode & 0777) == 0660) ||
+       (info->st_mode & 0777) == 0600);
+}
+
 static int listener_directory(gid_t group) {
   struct stat info;
   int root, directory;
   if (!runtime_directory_safe()) return -1;
   root = open("/run", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   if (root < 0) return -1;
-  int created = mkdirat(root, "aula-device", 0700) == 0;
-  if (!created && errno != EEXIST) { close(root); return -1; }
+  if (mkdirat(root, "aula-device", 0700) != 0 && errno != EEXIST) { close(root); return -1; }
   directory = openat(root, "aula-device", O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
   close(root);
   if (directory < 0) return -1;
-  if (created && (fchown(directory, 0, group) != 0 || fchmod(directory, 0750) != 0)) goto failed;
+  if (fstat(directory, &info) != 0 || (directory_is_unfinished(&info) &&
+      (fchown(directory, 0, group) != 0 || fchmod(directory, 0750) != 0))) goto failed;
   if (fstat(directory, &info) == 0 && info.st_uid == 0 && info.st_gid == group &&
       (info.st_mode & 0777) == 0750) return directory;
 failed:
@@ -57,8 +68,7 @@ static int recover_listener(int directory, gid_t group, struct sockaddr_un *addr
   struct stat before, after;
   int fd, result, saved_errno;
   if (fstatat(directory, "control.sock", &before, AT_SYMLINK_NOFOLLOW) != 0) return errno == ENOENT;
-  if (!S_ISSOCK(before.st_mode) || before.st_uid != 0 || before.st_gid != group ||
-      (before.st_mode & 0777) != 0660) return 0;
+  if (!socket_is_ours(&before, group)) return 0;
   fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) return 0;
   if (fcntl(fd, F_SETFL, O_NONBLOCK) != 0) { close(fd); return 0; }
@@ -86,7 +96,7 @@ int aula_device_listener(gid_t gateway_group) {
   if (!lock_listener(directory) || !recover_listener(directory, gateway_group, &address)) goto done;
   fd = socket(AF_UNIX, SOCK_STREAM, 0);
   if (fd < 0) goto done;
-  mode_t previous = umask(0077);
+  mode_t previous = umask(0177);
   okay = bind(fd, (struct sockaddr *)&address, sizeof(address)) == 0;
   umask(previous);
   if (okay) okay = activate_socket(directory, fd, gateway_group);

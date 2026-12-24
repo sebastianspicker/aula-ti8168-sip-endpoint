@@ -17,7 +17,7 @@ include gateway/sources.mk
 PREVIEW_CPPFLAGS := -Igateway/preview -I../sipd/include \
 	-I../sipd/src/backends
 
-.PHONY: all clean fastcgi ui-install ui-build ui-test device-control test gateway-check \
+.PHONY: all clean fastcgi fastcgi-test ui-install ui-build ui-test device-control test gateway-check \
 	print-preview-sources print-gateway-sources print-device-client-sources
 
 all: device-control
@@ -71,6 +71,22 @@ $(BUILD)/fcgi/sipd/%.o: ../sipd/%.c | check-fcgi-prefix
 
 -include $(FCGI_OBJECTS:.o=.d)
 
+# The adapter test runs the real FastCGI workers and preview over loopback, so
+# it needs libfcgi and stays out of `test`. It includes the adapter's two
+# translation units to shorten its time limits and to inject accept failures.
+FCGI_TEST := $(BUILD)/tests/test_fastcgi_adapter
+FCGI_TEST_OBJECTS := $(BUILD)/fcgi/tests/test_fastcgi_adapter.o \
+	$(filter-out %/fastcgi_main.o %/fastcgi_preview.o,$(FCGI_OBJECTS))
+
+fastcgi-test: check-fcgi-prefix $(FCGI_TEST)
+	$(FCGI_TEST)
+
+$(FCGI_TEST): $(FCGI_TEST_OBJECTS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -pthread $^ $(LDLIBS) -L$(FCGI_PREFIX)/lib -lfcgi -o $@
+
+-include $(BUILD)/fcgi/tests/test_fastcgi_adapter.d
+
 ui-install:
 	sh $(DEPENDENCY_RUNNER) --install
 
@@ -113,7 +129,9 @@ $(BUILD)/check/sipd/%.o: ../sipd/%.c
 # the device client half, compiled without FastCGI. A non-zero exit fails.
 CONSOLE_TESTS := test_gateway_basics test_gateway_session_renewal test_gateway_auth \
 	test_gateway_idempotency test_gateway_logging test_gateway_auth_limits test_fastcgi_request \
-	test_gateway_device test_gateway_device_routing test_device_credentials
+	test_gateway_device test_gateway_device_routing test_device_credentials \
+	test_preview_reader test_gateway_routes test_gateway_threads test_gateway_store \
+	test_gateway_control test_device_server
 GATEWAY_OBJECTS := $(patsubst %.c,$(BUILD)/obj/%.o,$(GATEWAY_SOURCES))
 CONSOLE_TEST_BINARIES := $(addprefix $(BUILD)/tests/,$(CONSOLE_TESTS))
 CONSOLE_TEST_OBJECTS := $(CONSOLE_TESTS:%=$(BUILD)/obj/tests/%.o)
@@ -138,6 +156,22 @@ $(BUILD)/obj/tests/device_transport_real.o: device/transport.c device/transport.
 	$(CC) $(CPPFLAGS) $(CFLAGS) -Daula_device_connect=aula_device_connect_real -c $< -o $@
 
 $(BUILD)/tests/test_device_credentials: $(BUILD)/obj/tests/test_device_credentials.o $(DEVICE_COMPANION_OBJECTS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -pthread $^ $(LDLIBS) -o $@
+
+# The preview test links the media core compiled by gateway-check.
+PREVIEW_OBJECTS := $(patsubst %.c,$(BUILD)/check/%.o,$(subst ../sipd/,sipd/,$(PREVIEW_SOURCES)))
+$(BUILD)/obj/tests/test_preview_reader.o: CPPFLAGS += $(PREVIEW_CPPFLAGS)
+$(BUILD)/tests/test_preview_reader: $(BUILD)/obj/tests/test_preview_reader.o $(PREVIEW_OBJECTS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -pthread $^ $(LDLIBS) -o $@
+
+$(BUILD)/tests/test_device_server: $(BUILD)/obj/tests/test_device_server.o $(DEVICE_COMPANION_OBJECTS)
+	@mkdir -p $(@D)
+	$(CC) $(CFLAGS) -pthread $^ $(LDLIBS) -o $@
+
+# The LSZ1 test includes gateway_control.c to reach its transport steps.
+$(BUILD)/tests/test_gateway_control: $(BUILD)/obj/tests/test_gateway_control.o $(filter-out %/gateway_control.o,$(GATEWAY_OBJECTS)) $(DEVICE_CLIENT_OBJECTS)
 	@mkdir -p $(@D)
 	$(CC) $(CFLAGS) -pthread $^ $(LDLIBS) -o $@
 

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import errno
 import importlib.util
+import io
 import json
 import os
 import signal
@@ -112,6 +113,22 @@ class LauncherConfigurationTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             launcher.nginx_quote("/path\nnext")
 
+    def test_hangup_interrupt_and_termination_request_a_stop(self) -> None:
+        supervisors = []
+        root = Path(__file__).resolve().parents[3]
+        with patch.object(launcher.sys, "argv", ["console.py", "start", "--repo-root", str(root)]), \
+                patch.object(launcher, "socket_paths", return_value={}), \
+                patch.object(launcher.Supervisor, "start", autospec=True,
+                             side_effect=lambda supervisor, *_: supervisors.append(supervisor) or 0), \
+                patch.object(launcher.signal, "signal") as install:
+            self.assertEqual(launcher.main(), 0)
+        handlers = {call.args[0]: call.args[1] for call in install.call_args_list}
+        self.assertEqual(set(handlers), {signal.SIGHUP, signal.SIGINT, signal.SIGTERM})
+        for number, handler in handlers.items():
+            supervisors[0].stopping = False
+            handler(number, None)
+            self.assertTrue(supervisors[0].stopping)
+
     def test_device_development_policy_is_explicit_and_bootstrap_is_one_time(self) -> None:
         with tempfile.TemporaryDirectory() as name:
             supervisor = launcher.Supervisor(Path(name), 8443)
@@ -153,6 +170,33 @@ class LauncherProvisionAndCleanupTests(unittest.TestCase):
         self.assertEqual(calls[3].args[2]["profile"], "private_lab")
         self.assertEqual(calls[3].args[2]["revision"], 7)
         self.assertEqual(calls[-1].args, ("POST", "/auth/logout", {}))
+
+    def test_refused_login_or_seed_is_reported_and_startup_continues(self) -> None:
+        credentials = {"username": "admin", "password": "fixture", "bootstrap_code": "bootstrap-fixture"}
+        login = {"csrf_token": "fixture-csrf"}
+        cases = (("credentials.json", [RuntimeError("gateway POST /auth/login returned 401 AUTH_INVALID")], 0),
+                 ("account.json", [login, {"entries": [], "revision": 7},
+                                   RuntimeError("409 DIRECTORY_FULL"), {}], 1))
+        for outdated, replies, ready_calls in cases:
+            with self.subTest(outdated=outdated):
+                api, ready = Mock(), Mock()
+                api.success.side_effect = replies
+                with patch.object(launcher.sys, "stderr", new_callable=io.StringIO) as stderr:
+                    launcher.provision(api, credentials, False, ready)
+                self.assertIn(outdated + " is outdated", stderr.getvalue())
+                self.assertIn("start fresh", stderr.getvalue())
+                self.assertNotIn("fixture", stderr.getvalue())
+                self.assertEqual(api.success.call_count, len(replies))
+                self.assertEqual(ready.call_count, ready_calls)
+
+    def test_a_login_failure_that_is_not_about_the_password_ends_the_start(self) -> None:
+        credentials = {"username": "admin", "password": "fixture", "bootstrap_code": "bootstrap-fixture"}
+        for bootstrap, status in ((False, 503), (True, 503), (True, 401)):
+            with self.subTest(bootstrap=bootstrap, status=status):
+                api = Mock()
+                api.success.side_effect = [{}] * bootstrap + [RuntimeError(f"gateway POST /auth/login returned {status} X")]
+                with self.assertRaises(RuntimeError):
+                    launcher.provision(api, credentials, bootstrap, Mock())
 
     def test_delayed_provider_requires_both_authenticated_status_responses(self) -> None:
         supervisor = launcher.Supervisor(Path("/home/user/project"), 8443)
@@ -237,6 +281,30 @@ class LauncherProvisionAndCleanupTests(unittest.TestCase):
         with patch.object(launcher.os, "killpg") as kill, patch.object(launcher.time, "monotonic", side_effect=[0, 5]):
             supervisor.cleanup()
         kill.assert_any_call(12345, signal.SIGKILL)
+
+    def test_cleanup_continues_when_a_process_group_cannot_be_signalled(self) -> None:
+        for exit_status, reported in ((0, False), (None, True)):
+            with self.subTest(exit_status=exit_status):
+                supervisor = launcher.Supervisor(Path("/home/user/project"), 8443)
+                refused, other = Mock(pid=12345), Mock(pid=12346)
+                refused.poll.return_value = exit_status
+                if exit_status is None:
+                    refused.wait.side_effect = subprocess.TimeoutExpired("providers", 2)
+                other.poll.return_value = 0
+                supervisor.children = [("providers", refused), ("nginx", other)]
+
+                def signal_group(group: int, sig: int) -> None:
+                    if group == 12345:
+                        raise PermissionError(errno.EPERM, "fixture")
+                    if sig == 0:
+                        raise ProcessLookupError
+
+                with patch.object(launcher.os, "killpg", side_effect=signal_group) as kill, \
+                        patch.object(launcher.sys, "stderr", new_callable=io.StringIO) as stderr:
+                    supervisor.cleanup()
+                kill.assert_any_call(12346, signal.SIGTERM)
+                other.wait.assert_called_once_with(timeout=2)
+                self.assertEqual("providers" in stderr.getvalue(), reported)
 
     def test_cleanup_does_not_remove_replaced_socket(self) -> None:
         supervisor = launcher.Supervisor(Path("/home/user/project"), 8443)

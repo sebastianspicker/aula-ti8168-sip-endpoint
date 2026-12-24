@@ -3,31 +3,26 @@
 /* Only fixed operation labels and numeric codes cross this diagnostic path.
  * Never include SIP URIs, payloads, peer addresses, or credential material. */
 static void pjsip_log_failure(const char *stage, int code, int os_error) {
-  (void)fprintf(stderr,
-                 "aula-sipd: sip-stage=%s code=%d os_error=%d\n",
+  aula_log_diagnostic(AULA_LOG_WARNING,
+      "sip-stage=%s code=%d os_error=%d",
                  stage, code, os_error);
-  (void)fflush(stderr);
 }
 
 static void pjsip_log_invite_disconnected(int state, int cause,
                                            int local_closing) {
-  (void)fprintf(
-      stderr,
-      "aula-sipd: sip-stage=invite-disconnected state=%d cause=%d local_closing=%d\n",
+  aula_log_diagnostic(AULA_LOG_NOTICE,
+      "sip-stage=invite-disconnected state=%d cause=%d local_closing=%d",
       state, cause, local_closing);
-  (void)fflush(stderr);
 }
 
 static void pjsip_log_uri_metadata(int code, int port_present,
                                    int user_present, int lr_present,
                                    int maddr_present, int inherited_transport,
                                    int actual_transport) {
-  (void)fprintf(
-      stderr,
-      "aula-sipd: sip-stage=authorize-uri-metadata code=%d port_present=%d user_present=%d lr=%d maddr_present=%d inherited_transport=%d actual_transport=%d\n",
+  aula_log_diagnostic(AULA_LOG_INFO,
+      "sip-stage=authorize-uri-metadata code=%d port_present=%d user_present=%d lr=%d maddr_present=%d inherited_transport=%d actual_transport=%d",
       code, port_present, user_present, lr_present, maddr_present,
       inherited_transport, actual_transport);
-  (void)fflush(stderr);
 }
 
 static void pjsip_log_peer_mismatch(
@@ -37,14 +32,12 @@ static void pjsip_log_peer_mismatch(
                           pinned->remote_address_length &&
       memcmp(resolved->remote_address, pinned->remote_address,
              resolved->remote_address_length) == 0;
-  (void)fprintf(
-      stderr,
-      "aula-sipd: sip-stage=authorize-dialog-peer-match code=%d transport_equal=%d address_equal=%d port_equal=%d resolved_port=%u pinned_port=%u\n",
+  aula_log_diagnostic(AULA_LOG_WARNING,
+      "sip-stage=authorize-dialog-peer-match code=%d transport_equal=%d address_equal=%d port_equal=%d resolved_port=%u pinned_port=%u",
       (int)AULA_STATUS_SECURITY_ERROR,
       resolved->transport == pinned->transport, address_equal,
       resolved->remote_port == pinned->remote_port,
       (unsigned int)resolved->remote_port, (unsigned int)pinned->remote_port);
-  (void)fflush(stderr);
 }
 
 static aula_status pjsip_operation_status(const char *stage, pj_status_t status) {
@@ -77,9 +70,9 @@ static void pjsip_observe_in_dialog_info(aula_pjsip_dialog *dialog,
   media_control = body != NULL &&
       pj_stricmp2(&body->content_type.type, "application") == 0 &&
       pj_stricmp2(&body->content_type.subtype, "media_control+xml") == 0;
-  (void)fprintf(stderr,
-      "aula-sipd: sip-stage=info-metadata sample=%u body_present=%d "
-      "media_control_xml=%d picture_fast_update=%d full_picture_supported=%d body_bytes=%u\n",
+  aula_log_diagnostic(AULA_LOG_INFO,
+      "sip-stage=info-metadata sample=%u body_present=%d "
+      "media_control_xml=%d picture_fast_update=%d full_picture_supported=%d body_bytes=%u",
       dialog->info_diagnostic_count, body != NULL, media_control,
       media_control != 0 ? pjsip_body_has_picture_update(body) : 0,
       media_control != 0 ? aula_sip_media_control_is_picture_update(

@@ -154,7 +154,8 @@ aula_status aula_media_session_request_video_keyframe(
 void aula_media_session_rollback(aula_media_session *session);
 /* Bounded, nonblocking ingress and egress.  At most
  * AULA_MEDIA_SESSION_MAX_INGRESS_PER_POLL datagrams are drained per media
- * transport, and at most one queued RTP packet per transmit stream is sent. */
+ * transport, and at most four video, two audio and one telephone-event packet
+ * are sent. */
 aula_status aula_media_session_poll(aula_media_session *session,
                                       aula_deadline deadline);
 /* Queues one RFC 4733 telephone-event packet on the negotiated audio stream.

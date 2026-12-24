@@ -22,10 +22,20 @@ struct aula_preview_reader {
   uint32_t last_timestamp;
   uint64_t current_timestamp_90khz;
   uint64_t last_timestamp_90khz;
+  /* The session header line, as PLAY and every keepalive send it. */
+  char session_header[160];
+  uint32_t session_timeout_seconds;
+  uint32_t keepalive_cseq;
+  uint64_t keepalive_due_milliseconds;
+  uint64_t media_messages;
+  /* In-sequence padding packets the depacketizer never sees. */
+  uint16_t padding_packets;
   uint8_t payload_type;
   int ssrc_locked;
   int sequence_locked;
   int au_active;
+  /* The unfinished access unit holds picture data, not only its prefix. */
+  int au_has_slice;
   int timestamp_locked;
   int decoder_ready;
   int drop_until_marker;

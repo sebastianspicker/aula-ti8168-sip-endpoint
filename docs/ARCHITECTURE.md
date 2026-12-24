@@ -354,8 +354,8 @@ The diagram draws remote hangup and failure only from `ESTABLISHED`. In the
 code, both are accepted from any non-terminal state. A timeout, transport
 error, media error or transient failure moves the call to `FAILED`. A
 permanent failure moves it to `TERMINAL_FAILURE`, and shutdown moves any
-state to `STOPPED`. Both of those are left out of the diagram. Reaching
-`ESTABLISHED` resets the retry counter. A retry is scheduled only while the
+state to `STOPPED`. Both of those are left out of the diagram. A call that has
+been `ESTABLISHED` for 30 seconds resets the retry counter. A retry is scheduled only while the
 attempt count is within the configured maximum.
 
 Where in the code:

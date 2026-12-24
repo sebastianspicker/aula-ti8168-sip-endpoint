@@ -23,8 +23,6 @@ aula_status aula_sip_driver_send_cancel(aula_sip_driver *driver, void *dialog,
                                           uint32_t cseq);
 aula_status aula_sip_driver_send_bye(aula_sip_driver *driver, void *dialog,
                                        uint32_t cseq);
-aula_status aula_sip_driver_start_reinvite(aula_sip_driver *driver, void *dialog,
-                                              const aula_sip_reinvite_request *request);
 aula_status aula_sip_driver_answer_reinvite(
     aula_sip_driver *driver, void *dialog, aula_bytes answer,
     const aula_sip_transaction_identity *transaction);

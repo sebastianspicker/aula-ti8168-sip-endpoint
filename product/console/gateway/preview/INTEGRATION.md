@@ -33,6 +33,9 @@ repository's C17 warning policy.
 4. Feed bounded socket reads to `push`, then call `drain` with no input until it
    returns `AULA_STATUS_AGAIN`. A returned access unit remains valid only until
    the next reader call.
+   While streaming, send whatever `aula_preview_reader_keepalive` returns so
+   that the camera does not expire the session, and measure idle time by
+   `aula_preview_reader_media_messages`, not by received bytes.
 5. Wait for the first returned IDR before sending an HTTP 200 response. Failure,
    timeout, unsupported packetization, or EOF before that point can therefore
    remain a truthful bounded JSON 503 response.
@@ -63,8 +66,8 @@ crossing connections.
 - Sequence gaps, SSRC changes, timestamp regressions, large timestamp jumps,
   and parameter-set changes clear decoder readiness. P frames are dropped until
   a new SPS/PPS-backed IDR is available. RTP timestamp wrap is unwrapped.
-- Single-NAL and FU-A packetization are supported. Other RFC 6184 aggregation
-  modes fail closed.
+- Single-NAL, STAP-A, and FU-A packetization are supported. Other RFC 6184
+  aggregation modes fail closed.
 - SPS/PPS are emitted as AVCDecoderConfigurationRecord data. Other NAL payload
   bytes are unchanged. B slices and data-partition/extension slices return
   `AULA_STATUS_UNSUPPORTED` with

@@ -82,7 +82,7 @@ make emulator-source-check  # public source inventory and private-artifact guard
 `QEMU_ARM_AS` and `QEMU_ARM_LD` select explicit `arm-none-eabi-as` and
 `arm-none-eabi-ld` executables. The generated
 [guest documentation](guest/README.md) explains its assertions and receipts.
-Probes use local Unix sockets and a socketpair; no external Ethernet connection
+Probes use inherited socket pairs only; no external Ethernet connection
 or vendor image is required.
 
 For an already built binary, run

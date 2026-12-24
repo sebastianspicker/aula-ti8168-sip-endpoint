@@ -110,8 +110,7 @@ static int media_session_payload_was_reserved(const aula_media_session_stream *s
 static aula_status media_session_create_stream(aula_media_session *session,
                                                 aula_media_session_stream *stream,
                                                 const aula_sdp_media_capabilities *capabilities,
-                                                uint8_t payload_type, uint64_t pacing_ns,
-                                                uint32_t maximum_queue_packets) {
+                                                uint8_t payload_type) {
   uint8_t random_bytes[10];
   aula_mutable_bytes random_output = {random_bytes, sizeof(random_bytes), 0U};
   aula_rtp_transport_config transport;
@@ -139,11 +138,10 @@ static aula_status media_session_create_stream(aula_media_session *session,
   policy.peer.bind_address_length = session->config.transport.local_address_length;
   policy.peer.expected_peer = NULL; policy.peer.expected_peer_authenticated = 0;
   policy.peer.symmetric_rtp_enabled = session->config.symmetric_rtp_enabled != 0;
-  policy.maximum_packet_bytes = session->config.rtp_mtu;
+  /* The configured size is for sending; the peer is never told of it. */
+  policy.maximum_packet_bytes = AULA_SIPD_MAX_RTP_PACKET_BYTES;
   status = aula_rtp_session_reserve(&transport, &stream->identity, &policy, &stream->transport);
   if (status != AULA_STATUS_OK) return status;
-  (void)pacing_ns;
-  (void)maximum_queue_packets;
   return AULA_STATUS_OK;
 }
 
@@ -161,10 +159,6 @@ static aula_status media_session_prepare_stream_runtime(
   (void)memset(&reporter_config, 0, sizeof(reporter_config));
   reporter_config.local_ssrc = stream->identity.ssrc; reporter_config.local_cname = session->config.local_cname;
   reporter_config.report_interval_ms = session->config.report_interval_ms;
-  reporter_config.feedback_media_ssrc = stream->identity.ssrc;
-  reporter_config.feedback_policy.accept_pli = 1; reporter_config.feedback_policy.accept_fir = 1;
-  reporter_config.feedback_policy.emit_pli = 1; reporter_config.feedback_policy.emit_fir = 1;
-  reporter_config.feedback_minimum_interval_ms = AULA_MEDIA_SESSION_FEEDBACK_MINIMUM_INTERVAL_MS;
   return aula_rtcp_reporter_create(&reporter_config, &stream->reporter);
 }
 
@@ -203,16 +197,12 @@ aula_status aula_media_session_reserve_internal(
   if (status == AULA_STATUS_OK) {
     status = media_session_create_stream(session, &session->video,
                                          &requested_capabilities->video,
-                                         session->video_payload_type,
-                                         AULA_MEDIA_SESSION_VIDEO_PACE_NS,
-                                         session->config.maximum_video_queue_packets);
+                                         session->video_payload_type);
   }
   if (status == AULA_STATUS_OK) {
     status = media_session_create_stream(session, &session->audio,
                                          &requested_capabilities->audio,
-                                         session->audio_payload_type,
-                                         AULA_MEDIA_SESSION_AUDIO_PACE_NS,
-                                         session->config.maximum_audio_queue_packets);
+                                         session->audio_payload_type);
   }
   if (status == AULA_STATUS_OK) status = aula_rtp_session_get_transport(session->video.transport,
                                                                             &video_transport);
@@ -240,7 +230,8 @@ aula_status aula_media_session_reserve_internal(
 }
 
 static aula_status media_session_prepare_validate_transport(
-    aula_media_session *session, const aula_sdp_negotiated_media *video,
+    aula_media_session *session, const aula_sdp_negotiated_session *negotiated,
+    const aula_sdp_negotiated_media *video,
     const aula_sdp_negotiated_media *audio) {
   aula_rtp_transport_info video_transport;
   aula_rtp_transport_info audio_transport;
@@ -250,13 +241,19 @@ static aula_status media_session_prepare_validate_transport(
     status = aula_rtp_session_get_transport(session->audio.transport, &audio_transport);
   }
   if (status == AULA_STATUS_OK &&
-      (video->local_rtp_port != video_transport.ports.rtp_port ||
-       video->local_rtcp_port != video_transport.ports.rtcp_port ||
-       video->local_rtcp_mux != video_transport.ports.rtcp_mux ||
+      ((!aula_sdp_negotiated_video_is_off(negotiated) &&
+        (video->local_rtp_port != video_transport.ports.rtp_port ||
+         video->local_rtcp_port != video_transport.ports.rtcp_port ||
+         video->local_rtcp_mux != video_transport.ports.rtcp_mux)) ||
        audio->local_rtp_port != audio_transport.ports.rtp_port ||
        audio->local_rtcp_port != audio_transport.ports.rtcp_port ||
-       audio->local_rtcp_mux != audio_transport.ports.rtcp_mux ||
-       !media_session_payload_was_reserved(
+       audio->local_rtcp_mux != audio_transport.ports.rtcp_mux)) {
+    status = AULA_STATUS_INVALID_DATA;
+  }
+  /* An answer to our offer must keep to our payload numbers. */
+  if (status == AULA_STATUS_OK &&
+      !aula_sdp_negotiated_answers_remote_offer(negotiated) &&
+      (!media_session_payload_was_reserved(
            &session->video, session->video_receive_payload_type) ||
        !media_session_payload_was_reserved(
            &session->audio, session->audio_receive_payload_type))) {
@@ -267,8 +264,9 @@ static aula_status media_session_prepare_validate_transport(
 
 static aula_status media_session_prepare_collect_payloads(
     aula_media_session *session, const aula_sdp_receive_media *video,
-    const aula_sdp_receive_media *audio) {
-  aula_status status = aula_media_session_collect_negotiated_payloads(
+    const aula_sdp_receive_media *audio, int video_off) {
+  aula_status status = video_off != 0 ? AULA_STATUS_OK :
+      aula_media_session_collect_negotiated_payloads(
       video->codecs, video->codec_count, &session->video);
   if (status == AULA_STATUS_OK) {
     status = aula_media_session_collect_negotiated_payloads(audio->codecs, audio->codec_count,
@@ -413,8 +411,8 @@ static aula_status media_session_prepare_receive_shim(
   }
   (void)memset(&shim_config, 0, sizeof(shim_config));
   shim_config.accepted_payload_types = accepted; shim_config.accepted_payload_type_count = accepted_count;
-  shim_config.maximum_packet_bytes = session->config.rtp_mtu; shim_config.maximum_ssrcs = session->config.maximum_ssrcs;
-  shim_config.local_ssrc = session->video.identity.ssrc; shim_config.feedback_video_ssrc = session->video.identity.ssrc;
+  shim_config.maximum_packet_bytes = AULA_SIPD_MAX_RTP_PACKET_BYTES; shim_config.maximum_ssrcs = session->config.maximum_ssrcs;
+  shim_config.local_ssrc = session->video.identity.ssrc;
   shim_config.local_cname = session->config.local_cname; shim_config.report_interval_ms = session->config.report_interval_ms;
   shim_config.symmetric_rtp_enabled = session->config.symmetric_rtp_enabled != 0;
   return aula_rx_shim_create(&shim_config, &session->receive_shim);
@@ -423,7 +421,8 @@ static aula_status media_session_prepare_receive_shim(
 static aula_status media_session_prepare_security(
     aula_media_session *session, const aula_sdp_negotiated_session *negotiated,
     const aula_sdp_negotiated_media *video, const aula_sdp_negotiated_media *audio) {
-  aula_status status = media_session_prepare_authorize_stream(video, &session->video);
+  aula_status status = aula_sdp_negotiated_video_is_off(negotiated) ? AULA_STATUS_OK :
+      media_session_prepare_authorize_stream(video, &session->video);
   if (status == AULA_STATUS_OK)
     status = media_session_prepare_authorize_stream(audio, &session->audio);
   if (status == AULA_STATUS_OK)
@@ -442,15 +441,16 @@ static aula_status media_session_prepare_components(
       aula_sdp_negotiated_get_receive_media(negotiated, 1);
   const aula_sdp_receive_media *receive_audio =
       aula_sdp_negotiated_get_receive_media(negotiated, 0);
+  int video_off = aula_sdp_negotiated_video_is_off(negotiated);
   aula_status status = receive_video == NULL || receive_audio == NULL ?
       AULA_STATUS_INVALID_DATA : aula_media_session_prepare_select_codecs_internal(
-          session, video, receive_video, audio, receive_audio);
+          session, video, receive_video, audio, receive_audio, video_off);
   if (status == AULA_STATUS_OK)
-    status = media_session_prepare_validate_transport(session, video, audio);
+    status = media_session_prepare_validate_transport(session, negotiated, video, audio);
   if (status == AULA_STATUS_OK)
     status = media_session_prepare_collect_payloads(
-        session, receive_video, receive_audio);
-  if (status == AULA_STATUS_OK)
+        session, receive_video, receive_audio, video_off);
+  if (status == AULA_STATUS_OK && video_off == 0)
     status = media_session_configure_directional_payloads(&session->video, video);
   if (status == AULA_STATUS_OK)
     status = media_session_configure_directional_payloads(&session->audio, audio);

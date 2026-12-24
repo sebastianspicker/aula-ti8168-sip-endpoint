@@ -28,7 +28,8 @@ RETIRED = "lab/emulator/uv.lock"
 MAX_FILE = 16 * 1024 * 1024
 ARTIFACT_SUFFIXES = (".bin", ".img", ".ubi", ".ubifs", ".cpio", ".uimage", ".jffs2", ".squashfs",
                      ".elf", ".oob", ".dtb", ".rom", ".dump", ".tar", ".gz", ".xz", ".zst", ".lzma",
-                     ".zip", ".7z")
+                     ".zip", ".7z", ".tgz", ".bz2", ".tbz2", ".lz4", ".lzo", ".mtd", ".nand", ".raw", ".ko")
+ARTIFACT_NAMES = ("uimage", "zimage", "vmlinux", "mlo")
 
 
 def private_components(path: str) -> bool:
@@ -40,7 +41,8 @@ def private_components(path: str) -> bool:
 def private_artifact(path: str) -> bool:
     # Firmware and image payloads are private wherever they appear, including
     # outside the inventoried roots.
-    return path.casefold().endswith(ARTIFACT_SUFFIXES)
+    folded = path.casefold()
+    return folded.endswith(ARTIFACT_SUFFIXES) or folded.rsplit("/", 1)[-1] in ARTIFACT_NAMES
 
 
 def relative(value: object) -> str:

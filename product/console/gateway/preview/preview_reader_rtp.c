@@ -54,7 +54,8 @@ static aula_status parse_rtp(aula_bytes input, preview_rtp_packet *out_packet) {
       return AULA_STATUS_INVALID_DATA;
     }
   }
-  if (input.length == header_length + padding_length) {
+  /* A packet of padding alone is allowed; an empty one is not. */
+  if (input.length == header_length && padding_length == 0U) {
     return AULA_STATUS_INVALID_DATA;
   }
   out_packet->payload_type = (uint8_t)(data[1] & 0x7fU);
@@ -76,6 +77,7 @@ static aula_status recreate_depacketizer(aula_preview_reader *reader) {
   reader->depacketizer = replacement;
   reader->assembly_length = 0U;
   reader->au_active = 0;
+  reader->au_has_slice = 0;
   return AULA_STATUS_OK;
 }
 
@@ -94,9 +96,10 @@ static aula_status note_discontinuity(aula_preview_reader *reader,
 
 static aula_status lock_source_and_sequence(aula_preview_reader *reader,
                                              const preview_rtp_packet *packet,
-                                             int *out_gap) {
+                                             int *out_gap, int *out_lost) {
   aula_status status;
   *out_gap = 0;
+  *out_lost = 0;
   if (reader->ssrc_locked == 0) {
     reader->locked_ssrc = packet->ssrc;
     reader->ssrc_locked = 1;
@@ -112,7 +115,10 @@ static aula_status lock_source_and_sequence(aula_preview_reader *reader,
     status = note_discontinuity(reader, 0);
     if (status != AULA_STATUS_OK) return status;
     *out_gap = 1;
+    *out_lost = 1;
   }
+  /* The first packet can come from the middle of a picture. */
+  if (reader->sequence_locked == 0) *out_lost = 1;
   reader->next_sequence = (uint16_t)(packet->sequence + 1U);
   reader->sequence_locked = 1;
   return AULA_STATUS_OK;
@@ -125,7 +131,9 @@ static aula_status begin_timestamp(aula_preview_reader *reader,
   if (reader->au_active != 0 && packet->timestamp == reader->current_timestamp) {
     return AULA_STATUS_OK;
   }
-  if (reader->au_active != 0) {
+  /* Parameter sets, SEI and delimiters may carry an earlier timestamp than the
+   * picture they precede; only unfinished picture data is broken. */
+  if (reader->au_active != 0 && reader->au_has_slice != 0) {
     status = note_discontinuity(reader, 0);
     if (status != AULA_STATUS_OK) return status;
     *out_gap = 1;
@@ -152,11 +160,27 @@ static aula_status begin_timestamp(aula_preview_reader *reader,
 
 static aula_status begin_packet(aula_preview_reader *reader,
                                  const preview_rtp_packet *packet,
-                                 int *out_recoverable_gap) {
+                                 int *out_recoverable_gap, int *out_lost) {
   aula_status status = lock_source_and_sequence(reader, packet,
-                                                 out_recoverable_gap);
+                                                 out_recoverable_gap, out_lost);
   if (status != AULA_STATUS_OK) return status;
   return begin_timestamp(reader, packet, out_recoverable_gap);
+}
+
+static int nal_is_slice(uint8_t header) {
+  return (header & 0x1fU) >= 1U && (header & 0x1fU) <= 5U;
+}
+
+static int payload_has_slice(aula_bytes payload) {
+  uint8_t type = (uint8_t)(payload.data[0] & 0x1fU);
+  size_t offset = 1U;
+  if (type == 28U) return payload.length > 1U && nal_is_slice(payload.data[1]);
+  if (type != 24U) return nal_is_slice(payload.data[0]);
+  while (offset + 2U < payload.length) {
+    if (nal_is_slice(payload.data[offset + 2U])) return 1;
+    offset += 2U + (size_t)read_u16(payload.data + offset);
+  }
+  return 0;
 }
 
 static aula_status inspect_access_unit(aula_preview_reader *reader,
@@ -218,6 +242,7 @@ static aula_status finish_access_unit(aula_preview_reader *reader,
   int has_vcl;
   int parameter_changed;
   reader->au_active = 0;
+  reader->au_has_slice = 0;
   reader->last_timestamp = reader->current_timestamp;
   reader->last_timestamp_90khz = reader->current_timestamp_90khz;
   reader->timestamp_locked = 1;
@@ -251,7 +276,8 @@ static aula_status depacketize(aula_preview_reader *reader,
   (void)memset(&packet, 0, sizeof(packet));
   packet.header.payload_type = parsed->payload_type;
   packet.header.marker = parsed->marker;
-  packet.header.sequence_number = parsed->sequence;
+  packet.header.sequence_number =
+      (uint16_t)(parsed->sequence - reader->padding_packets);
   packet.header.timestamp = parsed->timestamp;
   packet.header.ssrc = parsed->ssrc;
   packet.header.header_bytes = PREVIEW_RTP_FIXED_HEADER_BYTES;
@@ -268,6 +294,7 @@ static aula_status depacketize(aula_preview_reader *reader,
     return AULA_STATUS_AGAIN;
   }
   if (status != AULA_STATUS_OK) return status;
+  if (payload_has_slice(parsed->payload)) reader->au_has_slice = 1;
   reader->assembly_length += output.length;
   return complete == 0 ? AULA_STATUS_AGAIN :
                          finish_access_unit(reader, out_unit);
@@ -291,20 +318,40 @@ static aula_status discard_broken_access_unit(
   return AULA_STATUS_AGAIN;
 }
 
+static void skip_padding(aula_preview_reader *reader,
+                         const preview_rtp_packet *packet) {
+  if (reader->sequence_locked == 0 || packet->ssrc != reader->locked_ssrc ||
+      packet->sequence != reader->next_sequence) return;
+  ++reader->next_sequence;
+  ++reader->padding_packets;
+}
+
 aula_status aula_preview_consume_rtp(
     aula_preview_reader *reader, aula_bytes bytes,
     aula_preview_access_unit *out_unit) {
   preview_rtp_packet parsed;
   aula_status status = parse_rtp(bytes, &parsed);
   int recoverable_gap = 0;
+  int lost = 0;
   if (status != AULA_STATUS_OK) return status;
+  if (parsed.payload.length == 0U) {
+    skip_padding(reader, &parsed);
+    return AULA_STATUS_AGAIN;
+  }
   if (parsed.payload_type != reader->payload_type) {
     return AULA_STATUS_INVALID_DATA;
   }
   if (reader->drop_until_marker != 0) {
     return discard_broken_access_unit(reader, &parsed);
   }
-  status = begin_packet(reader, &parsed, &recoverable_gap);
+  status = begin_packet(reader, &parsed, &recoverable_gap, &lost);
   if (status != AULA_STATUS_OK) return status;
+  /* The picture misses its start: showing the rest would pass it off as
+   * whole. */
+  if (lost != 0 && !aula_h264_payload_begins_picture(parsed.payload)) {
+    reader->drop_until_marker = parsed.marker == 0U;
+    reader->au_active = 0;
+    return AULA_STATUS_AGAIN;
+  }
   return depacketize(reader, &parsed, recoverable_gap, out_unit);
 }

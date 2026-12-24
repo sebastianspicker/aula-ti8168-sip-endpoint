@@ -48,27 +48,13 @@ typedef struct aula_zoom_dial_request {
   int has_target_port;
 } aula_zoom_dial_request;
 
-typedef struct aula_zoom_dial_target {
-  aula_zoom_profile profile;
-  aula_transport transport;
-  uint16_t port;
-  int has_explicit_port;
-} aula_zoom_dial_target;
-
 /* Writes a SIP URI built from the documented positional Zoom SIP dial fields:
  * meeting.passcode.command.host-key.reserved.dial-code@domain. The caller owns
  * and must wipe the output buffer after it has been handed to the SIP adapter. */
 aula_status aula_zoom_build_dial_target(
     const aula_zoom_dial_request *request, aula_mutable_bytes *output);
 
-/* Parses a built target without retaining or disclosing its secret fields. */
-aula_status aula_zoom_classify_dial_target(
-    const char *target_uri, aula_zoom_dial_target *out_target);
 
-/* Emits profile metadata only. It never emits a meeting ID, passcode, host key,
- * dial code, endpoint, or URI. */
-aula_status aula_zoom_format_redacted_profile(
-    aula_zoom_profile profile, aula_mutable_bytes *output);
 
 #ifdef __cplusplus
 }

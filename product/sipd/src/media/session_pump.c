@@ -1,9 +1,11 @@
 #include "session_private.h"
+#include "../rtp/session_internal.h"
 #include "aula_sipd/h264.h"
 #include "aula_sipd/platform.h"
 #include "aula_sipd/rtcp.h"
 #include "../rtcp/feedback.h"
 #include "../rtp/pacing_internal.h"
+#include "../rtcp/framing.h"
 #include <string.h>
 
 typedef struct media_session_h264_callback_context {
@@ -28,6 +30,25 @@ static uint32_t media_session_video_timestamp(uint64_t pts_ns) {
   uint64_t ticks = (pts_ns / UINT64_C(1000000)) * UINT64_C(90) +
                    ((pts_ns % UINT64_C(1000000)) * UINT64_C(90)) / UINT64_C(1000000);
   return (uint32_t)ticks;
+}
+
+/* A camera that reconnects starts a new clock.  Continue from the last frame
+ * plus the time that has passed, so the peer sees no jump. */
+static uint64_t media_session_continue_video_clock(aula_media_session *session,
+                                                   uint64_t pts_ns, uint64_t now_ns) {
+  uint64_t continued = pts_ns + session->video_clock_offset_ns;
+  if (session->video_clock_sent_ns != 0U && now_ns >= session->video_clock_sent_ns) {
+    uint64_t expected = session->video_clock_pts_ns +
+        (now_ns - session->video_clock_sent_ns);
+    uint64_t distance = continued > expected ? continued - expected : expected - continued;
+    if (distance > AULA_MEDIA_SESSION_VIDEO_CLOCK_JUMP_NS) {
+      session->video_clock_offset_ns += expected - continued;
+      continued = expected;
+    }
+  }
+  session->video_clock_pts_ns = continued;
+  session->video_clock_sent_ns = now_ns;
+  return continued;
 }
 
 static aula_status media_session_read_video_frame(aula_media_session *session,
@@ -174,7 +195,8 @@ static aula_status media_session_packetize_video_frame(aula_media_session *sessi
     return status;
   }
   saved_sequence = session->h264_packetizer.sequence_number;
-  session->h264_packetizer.timestamp = media_session_video_timestamp(frame->pts_ns);
+  session->h264_packetizer.timestamp = media_session_video_timestamp(
+      media_session_continue_video_clock(session, frame->pts_ns, now_ns));
   status = aula_h264_annexb_iterator_init(&iterator, frame->data,
       session->config.backend_config->maximum_access_unit_bytes);
   while (status == AULA_STATUS_OK &&
@@ -194,7 +216,6 @@ aula_status aula_media_session_pump_video_internal(aula_media_session *session,
                                                       aula_deadline deadline) {
   aula_media_frame frame;
   int has_idr;
-  int readiness_before_admission;
   aula_status status;
   status = media_session_read_video_frame(session, deadline, &frame);
   /* Drain the capture queue even when not sending; the frame is dropped
@@ -204,17 +225,32 @@ aula_status aula_media_session_pump_video_internal(aula_media_session *session,
     return status == AULA_STATUS_OK || status == AULA_STATUS_INVALID_DATA ?
         AULA_STATUS_AGAIN : status;
   if (status == AULA_STATUS_OK) status = media_session_update_h264_parameters(session, &frame, &has_idr);
-  if (status == AULA_STATUS_OK) {
-    readiness_before_admission = session->video_transmission_ready;
-    status = media_session_require_video_ready(session, has_idr);
-  }
+  if (status == AULA_STATUS_OK) status = media_session_require_video_ready(session, has_idr);
   if (status == AULA_STATUS_OK) {
     status = media_session_packetize_video_frame(session, &frame);
-    if (status != AULA_STATUS_OK)
-      session->video_transmission_ready = readiness_before_admission;
+    if (status != AULA_STATUS_OK) {
+      /* The peer sees no gap for a frame that was never sent, so it cannot ask
+       * for a repair.  Hold video until the next keyframe instead. */
+      session->video_transmission_ready = 0;
+      (void)aula_media_session_request_keyframe_internal(session);
+    }
     if (status == AULA_STATUS_LIMIT_EXCEEDED) status = AULA_STATUS_OK;
   }
   return status;
+}
+
+static aula_status media_session_account_send_failure(
+    aula_media_session_stream *stream, aula_status status, uint64_t now_ns) {
+  stream->send_drop_packets++;
+  if (status != AULA_STATUS_AGAIN) return status;
+  /* Only failures in a row count; a pause in sending starts over. */
+  if (stream->send_failing_since_ns == 0U || now_ns < stream->send_failed_ns ||
+      now_ns - stream->send_failed_ns > UINT64_C(1000000000)) {
+    stream->send_failing_since_ns = now_ns;
+  }
+  stream->send_failed_ns = now_ns;
+  return now_ns - stream->send_failing_since_ns >= AULA_MEDIA_SESSION_SEND_FAILURE_LIMIT_NS ?
+      AULA_STATUS_IO_ERROR : AULA_STATUS_AGAIN;
 }
 
 aula_status aula_media_session_flush_stream_internal(
@@ -235,9 +271,9 @@ aula_status aula_media_session_flush_stream_internal(
   if (status != AULA_STATUS_OK) {
     /* Dequeue transfers queue ownership; current transport has no requeue
      * primitive, so a would-block send is an explicit bounded drop. */
-    stream->send_drop_packets++;
-    return status;
+    return media_session_account_send_failure(stream, status, now_ns);
   }
+  stream->send_failing_since_ns = 0U;
   stream->sent_packets++;
   stream->sent_octets += packet.payload.length;
   status = aula_platform_ntp_now(&ntp_timestamp);
@@ -246,10 +282,9 @@ aula_status aula_media_session_flush_stream_internal(
   metrics.ssrc = stream->identity.ssrc;
   metrics.ntp_timestamp = ntp_timestamp;
   metrics.rtp_timestamp = packet.header.timestamp;
-  metrics.packet_count = stream->sent_packets > UINT32_MAX ? UINT32_MAX :
-                         (uint32_t)stream->sent_packets;
-  metrics.octet_count = stream->sent_octets > UINT32_MAX ? UINT32_MAX :
-                        (uint32_t)stream->sent_octets;
+  /* RFC 3550 6.4.1: both counters wrap. */
+  metrics.packet_count = (uint32_t)stream->sent_packets;
+  metrics.octet_count = (uint32_t)stream->sent_octets;
   status = aula_rtcp_reporter_build_sender_report(stream->reporter, &metrics, &report);
   if (status == AULA_STATUS_OK) status = aula_rtp_session_send_rtcp(
       stream->transport, (aula_bytes){report.data, report.length});
@@ -284,6 +319,31 @@ static uint8_t media_session_dtmf_receive_payload(
       session->dtmf_receive_payload_type : session->dtmf_payload_type;
 }
 
+/* The peer's stream is locked to one SSRC until it says goodbye or is silent. */
+static int media_session_source_is_quiet(const aula_media_session_stream *stream) {
+  uint64_t now_ns = 0U;
+  if (stream->received_ssrc == 0U ||
+      aula_platform_monotonic_now(&now_ns) != AULA_STATUS_OK) return 0;
+  return stream->peer_left != 0 ||
+      (now_ns > stream->received_ns &&
+       now_ns - stream->received_ns >= AULA_MEDIA_SESSION_RX_SILENCE_NS);
+}
+
+/* Nothing of the old stream applies to a new one. */
+static void media_session_follow_source(aula_media_session *session,
+                                        aula_media_session_stream *stream,
+                                        uint32_t ssrc) {
+  if (stream->received_ssrc == 0U || stream->received_ssrc == ssrc) return;
+  aula_rx_shim_forget_source_internal(session->receive_shim,
+                                      stream->receive_media_id,
+                                      stream->received_ssrc);
+  aula_rx_playout_restart(&stream->playout);
+  if (stream == &session->video)
+    (void)memset(&session->receive_parameter_sets, 0,
+                 sizeof(session->receive_parameter_sets));
+  stream->peer_left = 0;
+}
+
 static aula_status media_session_drain_rtp(aula_media_session *session,
                                             aula_media_session_stream *stream,
                                             const aula_rx_media_profile *receive_profile,
@@ -293,6 +353,8 @@ static aula_status media_session_drain_rtp(aula_media_session *session,
   aula_rtp_packet packet;
   aula_status status;
   packet_buffer->length = 0U;
+  if (media_session_source_is_quiet(stream) != 0)
+    aula_rtp_session_release_source(stream->transport);
   status = aula_rtp_session_receive_rtp(stream->transport, packet_buffer, &source, &packet);
   if (status != AULA_STATUS_OK) {
     if (media_session_reject_untrusted(session, status)) {
@@ -301,6 +363,7 @@ static aula_status media_session_drain_rtp(aula_media_session *session,
     }
     return status;
   }
+  media_session_follow_source(session, stream, source.ssrc);
   status = aula_rx_shim_accept_rtp_for_media(session->receive_shim, receive_profile, &source,
                                               (aula_bytes){packet_buffer->data,
                                                             packet_buffer->length});
@@ -312,9 +375,13 @@ static aula_status media_session_drain_rtp(aula_media_session *session,
     return status;
   }
   stream->received_ssrc = source.ssrc;
+  (void)aula_platform_monotonic_now(&stream->received_ns);
   if (stream == &session->audio && session->dtmf_enabled != 0 &&
       packet.header.payload_type == media_session_dtmf_receive_payload(session)) {
     aula_dtmf_event ignored_event;
+    /* The event consumed a sequence number, valid or not; keep audio playout
+     * continuous. */
+    aula_rx_playout_skip(&stream->playout, packet.header.sequence_number);
     status = aula_dtmf_receiver_accept(session->dtmf_receiver, &packet, &ignored_event);
     if (status != AULA_STATUS_OK && status != AULA_STATUS_AGAIN) {
       if (media_session_reject_untrusted(session, status)) {
@@ -323,8 +390,6 @@ static aula_status media_session_drain_rtp(aula_media_session *session,
       }
       return status;
     }
-    /* The event consumed a sequence number; keep audio playout continuous. */
-    aula_rx_playout_skip(&stream->playout, packet.header.sequence_number);
   } else {
     status = media_session_queue_received_packet(stream, &packet);
     if (status != AULA_STATUS_OK && status != AULA_STATUS_AGAIN &&
@@ -346,6 +411,8 @@ static aula_status media_session_drain_rtcp(aula_media_session *session,
                                              aula_mutable_bytes *packet_buffer,
                                              int receive_rtp,
                                              int *out_continue) {
+  /* A peer that sends no media can still ask for a keyframe. */
+  int known_source = receive_rtp != 0 && stream->received_ssrc != 0U;
   aula_rtp_source source;
   aula_rtcp_compound_summary summary;
   aula_status status;
@@ -370,10 +437,14 @@ static aula_status media_session_drain_rtcp(aula_media_session *session,
   source.ssrc = ((uint32_t)packet_buffer->data[4] << 24) |
                 ((uint32_t)packet_buffer->data[5] << 16) |
                 ((uint32_t)packet_buffer->data[6] << 8) | packet_buffer->data[7];
-  if (receive_rtp != 0) {
+  /* It may also have started over and not sent media since. */
+  if (source.ssrc != stream->received_ssrc && media_session_source_is_quiet(stream) != 0)
+    known_source = 0;
+  if (known_source != 0) {
     status = aula_rx_shim_accept_rtcp_source_internal(
         session->receive_shim, stream->receive_media_id, &source,
         (aula_bytes){packet_buffer->data, packet_buffer->length}, &summary);
+    if (status == AULA_STATUS_OK && summary.has_bye != 0) stream->peer_left = 1;
   } else {
     status = aula_rtcp_parse_compound(
         (aula_bytes){packet_buffer->data, packet_buffer->length}, &summary);
@@ -431,7 +502,7 @@ static aula_status media_session_discard_rtp(
 aula_status aula_media_session_drain_stream_internal(
     aula_media_session *session, aula_media_session_stream *stream) {
   uint8_t packet_storage[AULA_SIPD_MAX_RTP_PACKET_BYTES];
-  aula_mutable_bytes packet_buffer = {packet_storage, session->config.rtp_mtu, 0U};
+  aula_mutable_bytes packet_buffer = {packet_storage, sizeof(packet_storage), 0U};
   aula_rx_media_profile receive_profile;
   int receive_rtp;
   unsigned int count;
@@ -443,15 +514,19 @@ aula_status aula_media_session_drain_stream_internal(
     int rtp_ready = 0;
     int rtcp_ready = 0;
     int continue_drain = 0;
+    int playout_full = receive_rtp != 0 &&
+        stream->playout.count >= AULA_RX_PLAYOUT_MAX_PACKETS;
     aula_status status = aula_rtp_session_poll(stream->transport, &rtp_ready, &rtcp_ready);
     if (status == AULA_STATUS_AGAIN) return count == 0U ? AULA_STATUS_AGAIN : AULA_STATUS_OK;
     if (status != AULA_STATUS_OK) return status;
-    /* Full playout: leave datagrams in the kernel buffer instead of dropping them. */
-    if (rtp_ready != 0 && receive_rtp != 0 &&
-        stream->playout.count >= AULA_RX_PLAYOUT_MAX_PACKETS) return AULA_STATUS_OK;
-    if (rtcp_ready != 0 && receive_rtp == 0) {
+    /* One control packet goes first in each poll, so that a burst of media
+     * cannot hold up a keyframe request. */
+    if (rtcp_ready != 0 && (count == 0U || receive_rtp == 0 || playout_full != 0)) {
       status = media_session_drain_rtcp(session, stream, &packet_buffer,
                                         receive_rtp, &continue_drain);
+    } else if (rtp_ready != 0 && playout_full != 0) {
+      /* Leave datagrams in the kernel buffer instead of dropping them. */
+      return AULA_STATUS_OK;
     } else if (rtp_ready != 0 && receive_rtp != 0) {
       status = media_session_drain_rtp(session, stream, &receive_profile, &packet_buffer,
                                        &continue_drain);
@@ -494,14 +569,20 @@ aula_status aula_media_session_emit_receive_report_internal(
 }
 
 aula_status aula_media_session_send_receive_bye(aula_media_session *session) {
-  uint8_t output_data[16];
+  uint8_t output_data[AULA_RTCP_COMPOUND_PREFIX_BYTES + 8U];
   aula_mutable_bytes output = {output_data, sizeof(output_data), 0U};
+  aula_mutable_bytes bye;
   aula_status status;
   if (session == NULL || session->receive_shim == NULL || session->video.transport == NULL) {
     return AULA_STATUS_INVALID_ARGUMENT;
   }
-  status = aula_rx_shim_stop(session->receive_shim, &output);
+  status = aula_rtcp_begin_compound(session->video.identity.ssrc,
+                                     session->config.local_cname, &output);
+  if (status != AULA_STATUS_OK) return status;
+  bye = (aula_mutable_bytes){output.data + output.length,
+                             output.capacity - output.length, 0U};
+  status = aula_rx_shim_stop(session->receive_shim, &bye);
   if (status != AULA_STATUS_OK) return status;
   return aula_rtp_session_send_rtcp(session->video.transport,
-                                     (aula_bytes){output.data, output.length});
+                                     (aula_bytes){output.data, output.length + bye.length});
 }

@@ -51,7 +51,8 @@ root-owned mode-0700 directory. The companion validates ancestors, opens an
 exclusive lifetime lock, and rejects unsafe, incompatible, or concurrently
 owned journal and credential files. Writes use owner-only temporary files,
 file synchronization, atomic rename, and directory synchronization. A failed
-write disables further dispatch until restart. Accepted jobs and receipts are
+journal write disables further dispatch until restart; after a failed credential
+write the next request first repeats the startup checks. Accepted jobs and receipts are
 retained through replacement and rollback.
 
 This separation intentionally removes the old firmware HTTP/login client and

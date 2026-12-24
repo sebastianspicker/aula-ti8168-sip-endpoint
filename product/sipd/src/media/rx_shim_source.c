@@ -158,12 +158,6 @@ aula_status aula_rx_shim_create(const aula_rx_shim_config *config,
     reporter_config.local_ssrc = config->local_ssrc;
     reporter_config.local_cname = config->local_cname;
     reporter_config.report_interval_ms = config->report_interval_ms;
-    reporter_config.feedback_media_ssrc = config->feedback_video_ssrc;
-    reporter_config.feedback_policy.accept_pli = 1;
-    reporter_config.feedback_policy.accept_fir = 1;
-    reporter_config.feedback_policy.emit_pli = 1;
-    reporter_config.feedback_policy.emit_fir = 1;
-    reporter_config.feedback_minimum_interval_ms = AULA_RX_SHIM_FEEDBACK_MINIMUM_INTERVAL_MS;
     if (aula_rtcp_reporter_create(&reporter_config, &shim->reporter) != AULA_STATUS_OK) {
       aula_rx_shim_free_unpublished(shim);
       return AULA_STATUS_CONFIGURATION_ERROR;
@@ -273,18 +267,14 @@ static aula_status aula_rx_shim_accept_rtp_internal(aula_rx_shim *shim,
   entry->stats.last_seen_ns = now_ns;
   if (entry->first_seen_ns != 0U && now_ns > entry->first_seen_ns) {
     uint64_t elapsed_ns = now_ns - entry->first_seen_ns;
-    entry->stats.bitrate_bps = ((entry->stats.rtp.bytes - entry->first_bytes) * 8000000000ULL) /
-                               elapsed_ns;
+    /* Milliseconds keep the product within 64 bits for petabytes of media. */
+    if (elapsed_ns >= UINT64_C(1000000))
+      entry->stats.bitrate_bps = ((entry->stats.rtp.bytes - entry->first_bytes) * 8000ULL) /
+                                 (elapsed_ns / UINT64_C(1000000));
   }
   aula_rx_shim_account_jitter(entry, parsed.header.timestamp, now_ns);
   entry->previous_arrival_ns = now_ns;
   return AULA_STATUS_OK;
-}
-
-aula_status aula_rx_shim_accept_rtp(aula_rx_shim *shim,
-                                      const aula_rtp_source *source,
-                                      aula_bytes packet) {
-  return aula_rx_shim_accept_rtp_internal(shim, NULL, source, packet);
 }
 
 aula_status aula_rx_shim_accept_rtp_for_media(aula_rx_shim *shim,
@@ -305,15 +295,6 @@ static aula_status aula_rx_shim_validate_rtcp_input(
       AULA_STATUS_OK;
 }
 
-static aula_status aula_rx_shim_accept_rtcp_feedback(
-    aula_rx_shim *shim, aula_bytes packet, const aula_rtcp_compound_summary *summary) {
-  aula_rtcp_feedback feedback;
-  if ((summary->has_pli == 0 && summary->has_fir == 0) || shim->reporter == NULL) {
-    return AULA_STATUS_OK;
-  }
-  return aula_rtcp_reporter_accept_feedback(shim->reporter, packet, &feedback);
-}
-
 static void aula_rx_shim_update_rtcp_source(aula_rx_source_entry *entry,
                                               const aula_rtcp_compound_summary *summary,
                                               uint64_t now_ns) {
@@ -328,8 +309,7 @@ static aula_status aula_rx_shim_accept_rtcp_internal(aula_rx_shim *shim,
                                                         uint32_t media_id,
                                                         const aula_rtp_source *source,
                                                         aula_bytes packet,
-                                                        aula_rtcp_compound_summary *out_summary,
-                                                        int handle_feedback) {
+                                                        aula_rtcp_compound_summary *out_summary) {
   aula_rx_source_entry *entry;
   uint64_t now_ns = 0U;
   aula_status status;
@@ -346,82 +326,7 @@ static aula_status aula_rx_shim_accept_rtcp_internal(aula_rx_shim *shim,
   }
   (void)aula_platform_monotonic_now(&now_ns);
   entry->stats.rtcp_last_seen_ns = now_ns;
-  status = handle_feedback ? aula_rx_shim_accept_rtcp_feedback(shim, packet, out_summary) :
-      AULA_STATUS_OK;
-  if (status != AULA_STATUS_OK) return status;
   aula_rx_shim_update_rtcp_source(entry, out_summary, now_ns);
-  return AULA_STATUS_OK;
-}
-
-aula_status aula_rx_shim_accept_rtcp(aula_rx_shim *shim,
-                                       const aula_rtp_source *source,
-                                       aula_bytes packet,
-                                       aula_rtcp_compound_summary *out_summary) {
-  return aula_rx_shim_accept_rtcp_internal(shim, 0U, source, packet, out_summary, 1);
-}
-
-aula_status aula_rx_shim_accept_rtcp_for_media(aula_rx_shim *shim,
-                                                 uint32_t media_id,
-                                                 const aula_rtp_source *source,
-                                                 aula_bytes packet,
-                                                 aula_rtcp_compound_summary *out_summary) {
-  if (media_id == 0U) return AULA_STATUS_INVALID_ARGUMENT;
-  return aula_rx_shim_accept_rtcp_internal(shim, media_id, source, packet, out_summary, 1);
-}
-
-aula_status aula_rx_shim_get_ssrc_stats(const aula_rx_shim *shim,
-                                          uint32_t ssrc,
-                                          aula_rx_ssrc_stats *out_stats) {
-  uint32_t index;
-  if (shim == NULL || out_stats == NULL) {
-    return AULA_STATUS_INVALID_ARGUMENT;
-  }
-  for (index = 0U; index < shim->maximum_ssrcs; index++) {
-    if (shim->entries[index].active != 0 && shim->entries[index].stats.ssrc == ssrc) {
-      *out_stats = shim->entries[index].stats;
-      return AULA_STATUS_OK;
-    }
-  }
-  return AULA_STATUS_END;
-}
-
-aula_status aula_rx_shim_get_ssrc_stats_for_media(const aula_rx_shim *shim,
-                                                     uint32_t media_id, uint32_t ssrc,
-                                                     aula_rx_ssrc_stats *out_stats) {
-  uint32_t index;
-  if (shim == NULL || out_stats == NULL || media_id == 0U) return AULA_STATUS_INVALID_ARGUMENT;
-  for (index = 0U; index < shim->maximum_ssrcs; ++index) {
-    if (shim->entries[index].active != 0 && shim->entries[index].media_id == media_id &&
-        shim->entries[index].stats.ssrc == ssrc) {
-      *out_stats = shim->entries[index].stats;
-      return AULA_STATUS_OK;
-    }
-  }
-  return AULA_STATUS_END;
-}
-
-aula_status aula_rx_shim_get_state(const aula_rx_shim *shim,
-                                     aula_rx_shim_state *out_state) {
-  uint32_t index;
-  if (shim == NULL || out_state == NULL) return AULA_STATUS_INVALID_ARGUMENT;
-  (void)memset(out_state, 0, sizeof(*out_state));
-  out_state->local_ssrc = shim->local_ssrc;
-  out_state->last_report_ns = shim->last_report_ns;
-  out_state->last_bye_ns = shim->last_bye_ns;
-  out_state->started = shim->started;
-  out_state->bye_sent = shim->bye_sent;
-  out_state->rx_rendering = 0;
-  if (shim->reporter != NULL) {
-    aula_rtcp_reporter_state reporter_state;
-    if (aula_rtcp_reporter_get_state(shim->reporter, &reporter_state) == AULA_STATUS_OK) {
-      out_state->accepted_feedback = reporter_state.accepted_feedback;
-      out_state->rejected_feedback = reporter_state.rejected_feedback;
-      out_state->rate_limited_feedback = reporter_state.rate_limited_feedback;
-    }
-  }
-  for (index = 0U; index < shim->maximum_ssrcs; ++index) {
-    if (shim->entries[index].active != 0) out_state->active_ssrcs++;
-  }
   return AULA_STATUS_OK;
 }
 
@@ -442,7 +347,6 @@ aula_status aula_rx_shim_stop(aula_rx_shim *shim, aula_mutable_bytes *out_bye) {
     if (status != AULA_STATUS_OK) return status;
   }
   shim->bye_sent = 1;
-  (void)aula_platform_monotonic_now(&shim->last_bye_ns);
   return AULA_STATUS_OK;
 }
 
@@ -459,5 +363,12 @@ aula_status aula_rx_shim_accept_rtcp_source_internal(
     aula_rx_shim *shim, uint32_t media_id, const aula_rtp_source *source,
     aula_bytes packet, aula_rtcp_compound_summary *summary) {
   if (media_id == 0U) return AULA_STATUS_INVALID_ARGUMENT;
-  return aula_rx_shim_accept_rtcp_internal(shim, media_id, source, packet, summary, 0);
+  return aula_rx_shim_accept_rtcp_internal(shim, media_id, source, packet, summary);
+}
+
+/* The stream has ended and its place is free for the next one. */
+void aula_rx_shim_forget_source_internal(aula_rx_shim *shim, uint32_t media_id,
+                                          uint32_t ssrc) {
+  aula_rx_source_entry *entry = aula_rx_shim_find_entry(shim, media_id, ssrc);
+  if (entry != NULL) entry->active = 0;
 }

@@ -24,7 +24,7 @@ requires exclusive access; builds use shared leases.
 | Physical lab | Private session file, reviewed build manifest, entropy helper, recovery authority, and action confirmations |
 
 The default build does not download optional native dependencies. Explicit
-preparation commands, including `make sipd-pjsip`, `make console-fastcgi-host`
+preparation commands, including `make sipd-pjsip`, `make sipd-media-test`, `make console-fastcgi-host`
 and `make emulator-ui`, download pinned archives and check their digests.
 Use the versions and integrity records under
 [`dependencies/`](../dependencies/README.md).
@@ -49,8 +49,9 @@ Existing interactive emulator state is not used by verification.
 There is no repository-wide formatter target.
 
 Continuous integration (`.github/workflows/verify.yml`) runs `make ui-install`
-and `make verify` on Linux (gcc) and macOS (clang) automatically for
-Dependabot-authored pull requests, or by manual dispatch. Ordinary pushes and
+and `make verify`, followed by the download lanes below, on Linux (gcc) and
+macOS (clang) automatically for Dependabot-authored pull requests, or by manual
+dispatch. Ordinary pushes and
 human-authored PRs do not start the general verification workflow. Both jobs
 select Python 3.11 explicitly for the supported emulator floor.
 
@@ -64,10 +65,22 @@ also run on its own:
 | `make sipd-test` | C programs registered with CTest and linked against `aula_sipd_core` | `product/sipd/tests/` |
 | `make console-test` | C programs linked against the gateway and device-client sources, without FastCGI | `product/console/tests/` |
 | `make emulator-test` | Python `unittest`, including real C-client protocol contracts | `lab/emulator/tests/` |
-| `make ui-test` | Vitest unit tests for the console's pure TypeScript modules (needs `make ui-install`) | `product/console/web/src/*.test.ts` |
+| `make ui-test` | Vitest tests for the console's logic and its rendered screens (needs `make ui-install`) | `product/console/web/src/**/*.test.ts*` |
 | `make arm-userspace-test` | ARM runner input and failure-path checks; no cross compiler required | `lab/arm-userspace/tests/` |
 | `make qemu-input-test` | Firmware manifests, generated archives, NAND composition and private output paths | `lab/qemu/firmware/tests/` |
+| `make deployment-test` | Installer, start, rollback and removal scripts on a simulated board, with a power cut at every durable step; payload builder and service scripts | `deployment/tests/` |
+| `make tooling-test` | Campaign, provenance and dependency tools | `tooling/tests/` |
+| `make sip-peer-test` | The laboratory SIP peer | `lab/sip-peer/tests/` |
 | `make emulator-source-check` | Source inventory, patch targets and private-artifact checks, including staged content | `lab/qemu/tests/` and `lab/PUBLIC_SOURCES.json` |
+
+These lanes download pinned sources and are not part of `make test`:
+
+| Target | Tests |
+| --- | --- |
+| `make sipd-pjsip-test` | The daemon's tests with PJSIP, including real calls and registration against a scripted peer on loopback (Python 3.11 or newer) |
+| `make sipd-media-test` | The daemon's tests with libsrtp, FAAD2 and SpeexDSP: encrypted media, the camera's AAC and echo cancellation |
+| `make console-fastcgi-host` | The gateway linked against `libfcgi`, and its adapter test |
+| `make console-nginx-check` | nginx, built like the shipped one, loads both profiles |
 
 Tests need no running product service, physical device, browser or external
 network. Some create local Unix sockets and child processes. Test data goes

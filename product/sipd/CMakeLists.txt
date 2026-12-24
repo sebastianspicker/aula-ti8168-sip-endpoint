@@ -95,7 +95,6 @@ set(AULA_SIPD_CORE_SOURCES
     src/media/renderer_gate.c
     src/media/dtmf.c
     src/media/dtmf_state.c
-    src/media/rx_shim.c
     src/media/rx_shim_accounting.c
     src/media/rx_shim_source.c
     src/media/rx_playout.c
@@ -114,7 +113,6 @@ set(AULA_SIPD_CORE_SOURCES
     src/media/session_lifecycle.c
     src/backends/fixture.c
     src/backends/rtsp_parser.c
-    src/backends/rtsp_protocol_fixture.c
     src/backends/rtsp_native.c
     src/backends/rtsp_native_lifecycle.c
     src/backends/rtsp_native_reorder.c
